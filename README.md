@@ -222,7 +222,7 @@ the job.
 
 | Route | Schedule (UTC) | Purpose |
 | --- | --- | --- |
-| `/api/cron/not-arrived` | `0 22 * * *` | Message guardians of absent students |
+| `/api/cron/not-arrived` | `0 22 * * *` | Message guardians of students scheduled today who have not arrived |
 | `/api/cron/resolve` | `0 2 * * *` | Close sessions left open past closing + 60 min |
 
 Both times assume a **US-Eastern centre**, the schema default. 22:00 UTC is 17:00 EST /

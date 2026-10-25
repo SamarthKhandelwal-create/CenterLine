@@ -1,7 +1,7 @@
 import { NextResponse } from 'next/server';
 import { sql } from 'drizzle-orm';
 import { db } from '@/db';
-import { absentStudents } from '@/lib/attendance/queries';
+import { expectedToday } from '@/lib/schedule/queries';
 import { notArrivedRanToday, sendNotArrived } from '@/lib/sms/send';
 import { localHourMinute } from '@/lib/time/centre-time';
 import { isAuthorizedCron } from '@/lib/cron-auth';
@@ -55,10 +55,15 @@ export async function GET(request: Request) {
       continue;
     }
 
-    const absent = await absentStudents(centre.id, centre.timezone, at);
+    // Only students scheduled for today. Every active student who stayed home used to be
+    // texted, so a family that comes Monday and Thursday heard "we haven't seen them"
+    // every other evening, weekends included. A centre with no schedules texts nobody:
+    // without one there is no way to tell absent from not due.
+    const expected = await expectedToday(centre.id, centre.timezone, at);
+    const missing = expected.filter((s) => !s.arrived);
     let notified = 0;
     let skipped = 0;
-    for (const student of absent) {
+    for (const student of missing) {
       const outcome = await sendNotArrived({ studentId: student.studentId, centre, at });
       if (outcome.status === 'sent') notified += 1;
       else skipped += 1;
