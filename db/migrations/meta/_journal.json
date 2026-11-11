@@ -50,6 +50,13 @@
       "when": 1791754420601,
       "tag": "0006_faulty_umar",
       "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "7",
+      "when": 1794416992416,
+      "tag": "0007_clear_solo",
+      "breakpoints": true
     }
   ]
 }

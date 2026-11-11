@@ -2,13 +2,14 @@ import 'server-only';
 import { and, eq, inArray } from 'drizzle-orm';
 import { db as defaultDb, type Db } from '@/db';
 import {
+  centre as centreT,
   guardian as guardianT,
   student as studentT,
   studentGuardian,
   studentImportKey,
   studentSchedule,
 } from '@/db/schema';
-import { expectedMinutesFor } from '@/lib/students/expected-minutes';
+import { DEFAULT_SUBJECT_TIMES, expectedMinutesFor, subjectTimesOf } from '@/lib/students/expected-minutes';
 import { formatScheduleTime, parseScheduleTime, weekdayShortName } from '@/lib/schedule/weekday';
 import { detectHeaderRow, parseSpreadsheet } from './parse';
 import { matchColumns, type ColumnMapping } from './match-columns';
@@ -316,6 +317,9 @@ export async function analyzeImport(
     .from(studentT)
     .where(eq(studentT.centreId, centreId));
 
+  const [centreRow] = await db.select().from(centreT).where(eq(centreT.id, centreId)).limit(1);
+  const times = centreRow ? subjectTimesOf(centreRow) : DEFAULT_SUBJECT_TIMES;
+
   const keys = await db
     .select({
       studentId: studentImportKey.studentId,
@@ -435,7 +439,14 @@ export async function analyzeImport(
     }
 
     const subjects = candidate.subjects.length > 0 ? candidate.subjects : (existing.subjects ?? []);
-    const expected = candidate.expectedMinutes ?? expectedMinutesFor(subjects);
+    // The file's own minutes win. Without them the allowance follows the subject count
+    // only when the subjects changed: a student whose time was set by hand — a double
+    // session cut to 45 — must not be reset to the default by re-importing the roster.
+    const expected =
+      candidate.expectedMinutes ??
+      (subjectsEqual(existing.subjects ?? [], subjects)
+        ? existing.expectedMinutes
+        : expectedMinutesFor(subjects, times));
     const guardian = guardianByStudent.get(matchedId);
 
     const changes: { field: string; from: string; to: string }[] = [];

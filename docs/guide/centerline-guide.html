@@ -1,0 +1,320 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Using Centerline</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Public+Sans:ital,wght@0,400;0,500;0,600;0,700;0,800;1,400&display=swap" rel="stylesheet">
+<style>
+  /* The app's own palette (app/globals.css), plus the semantic colours the floor and
+     kiosk already use: emerald for "in the building", amber and red for over time. */
+  :root {
+    --ink: hsl(222 47% 11%);
+    --ink-2: hsl(215 25% 27%);
+    --muted: hsl(215 16% 42%);
+    --rule: hsl(214 32% 88%);
+    --wash: hsl(210 40% 96.5%);
+    --paper: #fff;
+    --green: hsl(152 61% 30%);
+    --green-wash: hsl(149 60% 94%);
+    --amber: hsl(32 90% 36%);
+    --amber-wash: hsl(45 96% 91%);
+    --red: hsl(0 72% 47%);
+    --red-wash: hsl(0 86% 95%);
+  }
+  @page { size: Letter; margin: 0; }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+  body {
+    font-family: 'Public Sans', system-ui, sans-serif;
+    color: var(--ink);
+    background: hsl(214 20% 86%);
+    font-size: 9.6pt;
+    line-height: 1.42;
+    font-variant-numeric: tabular-nums;
+  }
+  ::selection { background: hsl(222 47% 11% / .14); }
+
+  .sheet {
+    width: 8.5in; height: 11in;
+    margin: 24px auto;
+    background: var(--paper);
+    padding: .5in .55in .45in;
+    display: flex; flex-direction: column;
+    overflow: hidden;
+    break-after: page;
+  }
+  .sheet:last-child { break-after: auto; }
+  @media print { body { background: #fff; } .sheet { margin: 0; } }
+
+  /* ---------- masthead ---------- */
+  .mast {
+    background: var(--ink); color: #fff;
+    margin: -.5in -.55in 0; padding: .42in .55in .34in;
+    display: grid; grid-template-columns: 1fr 1fr; align-items: end; column-gap: .36in;
+  }
+  .mast h1 { font-size: 30pt; font-weight: 800; letter-spacing: -.03em; line-height: 1; }
+  .mast p { color: hsl(215 20% 72%); font-size: 10.5pt; margin-top: 8px; max-width: 46ch; }
+  .mast h1 { white-space: nowrap; }
+  .roles { display: grid; gap: 6px; font-size: 8.6pt; padding-bottom: 2px; }
+  .roles div { display: grid; grid-template-columns: 64px 1fr; gap: 10px; align-items: baseline; }
+  .roles b { color: #fff; font-weight: 700; }
+  .roles span { color: hsl(215 20% 75%); }
+
+  .pagehead {
+    display: flex; justify-content: space-between; align-items: baseline;
+    border-bottom: 2px solid var(--ink); padding-bottom: 8px;
+  }
+  .pagehead h1 { font-size: 19pt; font-weight: 800; letter-spacing: -.025em; }
+  .pagehead p { color: var(--muted); font-size: 9pt; }
+
+  /* ---------- body grid ---------- */
+  .cols { display: grid; grid-template-columns: 1fr 1fr; column-gap: .36in; margin-top: 18px; flex: 1; align-content: start; }
+  .col { display: flex; flex-direction: column; gap: 17px; }
+  section h2 {
+    font-size: 12.5pt; font-weight: 750; letter-spacing: -.015em; line-height: 1.2;
+    margin-bottom: 6px; text-wrap: balance;
+  }
+  section h2 small { font-size: 8pt; font-weight: 600; color: var(--muted); letter-spacing: 0; margin-left: 6px; }
+  section > p { color: var(--ink-2); max-width: 60ch; }
+  section > p + p, section > p + ol, section > ol + p, section > p + .tiles, section > .tiles + p { margin-top: 6px; }
+
+  ol.steps { list-style: none; counter-reset: s; display: grid; gap: 5px; margin-top: 6px; }
+  ol.steps li { counter-increment: s; display: grid; grid-template-columns: 17px 1fr; gap: 7px; color: var(--ink-2); }
+  ol.steps li::before {
+    content: counter(s); font-size: 7.6pt; font-weight: 700; color: #fff; background: var(--ink);
+    width: 15px; height: 15px; border-radius: 50%; display: grid; place-items: center; margin-top: 1px;
+  }
+  ul.plain { list-style: none; display: grid; gap: 4px; margin-top: 6px; }
+  ul.plain li { padding-left: 12px; position: relative; color: var(--ink-2); }
+  ul.plain li::before { content: ''; position: absolute; left: 1px; top: .58em; width: 5px; height: 1.5px; background: var(--muted); }
+
+  /* App controls, drawn as they appear on screen. */
+  .btn {
+    display: inline-block; font-weight: 600; font-size: 8.4pt; line-height: 1;
+    padding: 3.5px 7px 4px; border-radius: 5px; border: 1px solid var(--rule);
+    background: #fff; color: var(--ink); white-space: nowrap; vertical-align: 1px;
+  }
+  .btn.solid { background: var(--ink); border-color: var(--ink); color: #fff; }
+  .btn.danger { background: var(--red); border-color: var(--red); color: #fff; }
+  .nav { font-weight: 600; color: var(--ink); background: var(--wash); padding: 1px 5px 2px; border-radius: 4px; white-space: nowrap; }
+  .say { font-weight: 650; color: var(--ink); }
+
+  .tiles { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 8px; }
+  .tile { border-radius: 9px; padding: 8px 10px 9px; border: 1.5px solid var(--rule); }
+  .tile b { display: block; font-size: 10.5pt; font-weight: 700; }
+  .tile span { font-size: 8.2pt; font-weight: 600; }
+  .tile.in { background: var(--green-wash); border-color: hsl(152 45% 62%); }
+  .tile.in span { color: var(--green); }
+  .tile.out span { color: var(--muted); }
+  .tile-note { font-size: 8.4pt; color: var(--muted); margin-top: 5px; }
+
+  /* Kiosk messages and floor timer colours: a two-column lookup. */
+  table.lookup { width: 100%; border-collapse: collapse; margin-top: 6px; font-size: 8.9pt; }
+  table.lookup td { padding: 5px 0; vertical-align: top; border-top: 1px solid var(--rule); }
+  table.lookup tr:last-child td { border-bottom: 1px solid var(--rule); }
+  table.lookup td:first-child { width: 36%; padding-right: 10px; font-weight: 650; }
+  table.lookup td:last-child { color: var(--ink-2); }
+  .swatch { display: inline-block; width: 9px; height: 9px; border-radius: 2px; margin-right: 6px; vertical-align: -.5px; }
+
+  .note {
+    background: var(--wash); border-radius: 7px; padding: 8px 10px; margin-top: 8px;
+    font-size: 8.8pt; color: var(--ink-2);
+  }
+  .note b { color: var(--ink); }
+  .note.warn { background: var(--amber-wash); }
+
+  .emergency {
+    border: 1.5px solid var(--red); border-radius: 9px; padding: 10px 12px 11px;
+    background: var(--red-wash);
+  }
+  .emergency h2 { color: hsl(0 72% 36%); }
+  .emergency p { color: hsl(0 45% 22%); }
+
+  /* Troubleshooting, full width on page two. */
+  .fix { margin-top: 20px; border-top: 2px solid var(--ink); padding-top: 10px; }
+  .fix h2 { font-size: 12.5pt; font-weight: 750; letter-spacing: -.015em; margin-bottom: 4px; }
+  .fix dl { display: grid; grid-template-columns: 1fr 1fr; column-gap: .36in; }
+  .fix dl div { padding: 6px 0; border-bottom: 1px solid var(--rule); }
+  .fix dt { font-weight: 650; font-size: 9.2pt; }
+  .fix dd { color: var(--ink-2); font-size: 8.9pt; }
+
+  footer {
+    display: flex; justify-content: space-between; margin-top: 14px; padding-top: 8px;
+    border-top: 1px solid var(--rule); font-size: 7.8pt; color: var(--muted);
+  }
+</style>
+</head>
+<body>
+
+<!-- ======================= PAGE 1: the front desk ======================= -->
+<div class="sheet">
+  <header class="mast">
+    <div>
+      <h1>Using Centerline</h1>
+      <p>Check-in, check-out and staff hours for your Kumon centre. Page 1 covers the front desk; page 2 covers the instructor’s jobs.</p>
+    </div>
+    <div class="roles">
+      <div><b>Staff</b><span>Floor, the kiosk, Emergency</span></div>
+      <div><b>Instructor</b><span>Everything, plus students, schedules, staff hours and closing the day</span></div>
+    </div>
+  </header>
+
+  <div class="cols">
+    <div class="col">
+      <section>
+        <h2>Set up the door tablet <small>Instructor · once</small></h2>
+        <ol class="steps">
+          <li><span>On the tablet, sign in with the <b>instructor</b> account.</span></li>
+          <li><span>Press <span class="btn">Open kiosk</span> at the top of the screen, then <span class="say">Start kiosk mode</span>.</span></li>
+          <li><span>Leave it there. The tablet stays a kiosk even after a restart, and it is no longer signed in as you.</span></li>
+        </ol>
+        <p class="note">Use the instructor account here. A tablet set up with the staff account works for students but <b>won’t show the staff clock-in button.</b></p>
+      </section>
+
+      <section>
+        <h2>Students coming and going</h2>
+        <p>A student never chooses “in” or “out”. The same action does both, and Centerline works out which.</p>
+        <ol class="steps">
+          <li><span><b>Scan the card</b> on the scanner. No button to press first.</span></li>
+          <li><span><b>No card?</b> Tap <span class="say">Find my name</span>, then tap their name.</span></li>
+          <li><span><b>Can’t use the kiosk?</b> Staff check them in from <span class="nav">Floor</span> → <span class="btn">Check in</span>.</span></li>
+        </ol>
+        <div class="tiles" aria-hidden="true">
+          <div class="tile in"><b>Maya R.</b><span>Check out</span></div>
+          <div class="tile out"><b>Leo K.</b><span>Check in</span></div>
+        </div>
+        <p class="tile-note">On the name list, green means the student is in the building, and those names are listed first.</p>
+      </section>
+
+      <section>
+        <h2>What the kiosk might say</h2>
+        <table class="lookup">
+          <tr><td>Not yet</td><td>They’re leaving more than 5 minutes per subject before their time is up. They stay checked in; staff can check them out from Floor.</td></tr>
+          <tr><td>Already checked in / out</td><td>They tapped twice within 20 seconds. Nothing changed; wait a moment and tap again.</td></tr>
+          <tr><td>All done today</td><td>They’ve already used most of today’s time. If they should come back in, staff check them in from Floor.</td></tr>
+          <tr><td>Please see the front desk</td><td>The card or name couldn’t be used. Staff check them in from Floor.</td></tr>
+        </table>
+      </section>
+    </div>
+
+    <div class="col">
+      <section>
+        <h2>Staff clock in and out</h2>
+        <ol class="steps">
+          <li><span>On the kiosk’s main screen, tap <span class="say">Staff clock in / out</span>.</span></li>
+          <li><span>Tap your name. Green means you’re on shift; tapping again clocks you out.</span></li>
+        </ol>
+        <p>No password is needed. If you forgot to clock out, tap your name at the kiosk next time you’re in and tell the instructor.</p>
+      </section>
+
+      <section>
+        <h2>Floor: who’s here right now</h2>
+        <p>The headcount in the corner is everyone checked in. Each student shows how long they’ve been here against the time they’re allowed.</p>
+        <table class="lookup">
+          <tr><td><span class="swatch" style="background:var(--ink)"></span>Normal</td><td>Within their time.</td></tr>
+          <tr><td><span class="swatch" style="background:var(--amber)"></span>Amber</td><td>Past their time.</td></tr>
+          <tr><td><span class="swatch" style="background:var(--red)"></span>Red</td><td>More than 15 minutes past. Worth a look.</td></tr>
+        </table>
+        <ul class="plain">
+          <li><span class="btn">Check out</span> on a student signs them out, even early, for example when a parent picks up.</li>
+          <li><span class="btn">Message</span> texts their guardian, if the guardian agreed to texts.</li>
+          <li>The search box finds a student who is here.</li>
+        </ul>
+      </section>
+
+      <section class="emergency">
+        <h2>Emergency</h2>
+        <p>The red <span class="btn danger">Emergency</span> button is at the top of every page. It lists every student in the building right now, with each guardian’s name and phone number. Print it or take the screen with you during a fire drill or evacuation.</p>
+      </section>
+
+      <section>
+        <h2>Taking the tablet out of kiosk mode</h2>
+        <p>Tap <span class="say">Exit kiosk</span> in the bottom corner and confirm. To put it back, sign in as the instructor and press <span class="btn">Open kiosk</span> again.</p>
+      </section>
+    </div>
+  </div>
+
+  <footer><span>Centerline · Front desk</span><span>1 / 2</span></footer>
+</div>
+
+<!-- ======================= PAGE 2: the instructor ======================= -->
+<div class="sheet">
+  <div class="pagehead">
+    <h1>For the instructor</h1>
+    <p>Each heading is a page in the top bar, shown only when you sign in as the instructor.</p>
+  </div>
+
+  <div class="cols">
+    <div class="col">
+      <section>
+        <h2>Close the day</h2>
+        <p>Open <span class="nav">Day</span> in the top bar before you leave. Work down the page until it says <span class="say">Everything is closed out.</span></p>
+        <ul class="plain">
+          <li><b>Estimated check-outs to confirm:</b> students who forgot to check out. Centerline closes them an hour after closing and marks the time <b>Estimated</b>. Check each time, then press <span class="btn solid">Confirm all</span>.</li>
+          <li><b>Still checked in:</b> check them out, or leave them to close on their own.</li>
+          <li><b>Expected but not seen today:</b> students scheduled for today who never arrived.</li>
+        </ul>
+        <p class="note">An estimated time is never shown as real. Confirming adds your confirmation alongside it, so the record stays honest for audits.</p>
+      </section>
+
+      <section>
+        <h2>Students</h2>
+        <ul class="plain">
+          <li><span class="btn">Import roster</span>: drop in the CSV or Excel export. It finds the columns itself, and importing the same file again changes nothing.</li>
+          <li><span class="btn">Add student</span>: for one new student.</li>
+          <li><b>Time per subject count:</b> set how long 1- and 2-subject students stay (for example 30 and 45), then press <span class="btn solid">Apply to all students</span>. New students and imports use the same times.</li>
+          <li>Open a student to change their days and arrival times, their guardian, or give just them a different time.</li>
+          <li><span class="btn">Print QR cards</span>: print a card for each student.</li>
+        </ul>
+        <p class="note warn"><b>Issue new cards replaces every card at once.</b> Every card printed before stops working. For one lost card, have the student use Find my name until you reprint the set.</p>
+      </section>
+    </div>
+
+    <div class="col">
+      <section>
+        <h2>Schedule</h2>
+        <p>Set which days each student comes and when they arrive. <span class="say">Build a schedule</span> plans a timetable for everyone at once and shows how many students land in each time slot. The Day page uses this to know who is expected.</p>
+      </section>
+
+      <section>
+        <h2>History</h2>
+        <p>Every check-in and check-out, by date or by student. <span class="btn">Export CSV</span> downloads it as a spreadsheet. Records are never deleted or overwritten; a correction is added next to the original.</p>
+      </section>
+
+      <section>
+        <h2>Staff</h2>
+        <ul class="plain">
+          <li>Shows who is <b>on shift</b> now and every shift from the last two weeks.</li>
+          <li><span class="btn">Export shifts</span> for payroll, and <span class="btn">Export staff list</span> to see who has an account.</li>
+          <li><span class="btn">Import staff</span> adds people from a spreadsheet of names, emails and roles.</li>
+        </ul>
+        <p class="note">Shifts are only started and ended at the kiosk. To fix one left open overnight, tap that person’s name at the kiosk.</p>
+      </section>
+
+      <section>
+        <h2>Accounts</h2>
+        <p><b>Staff</b> sign in to the shared front-desk account and see only Floor. <b>Instructors</b> see everything. Staff who only clock in at the kiosk don’t need a login at all.</p>
+      </section>
+    </div>
+  </div>
+
+  <div class="fix">
+    <h2>When something goes wrong</h2>
+    <dl>
+      <div><dt>Forgot your password</dt><dd>Press <span class="say">Forgot your password?</span> on the sign-in page. A link goes to the account’s email and works for one hour.</dd></div>
+      <div><dt>The tablet shows the sign-in page</dt><dd>It has left kiosk mode. Sign in as the instructor, then press <span class="say">Open kiosk</span> → <span class="say">Start kiosk mode</span>.</dd></div>
+      <div><dt>A student can’t check out (“Not yet”)</dt><dd>They’re leaving early. Staff check them out from Floor.</dd></div>
+      <div><dt>The staff button is missing on the kiosk</dt><dd>The tablet was set up with the staff account. Exit kiosk, then set it up again as the instructor.</dd></div>
+      <div><dt>A student forgot to check out</dt><dd>Nothing to do on the night. Their check-out appears as Estimated on Day the next time you open it; confirm it there.</dd></div>
+      <div><dt>A card won’t scan</dt><dd>Use Find my name for now. If the card is lost, see the note under Students.</dd></div>
+    </dl>
+  </div>
+
+  <footer><span>Centerline · Instructor</span><span>2 / 2</span></footer>
+</div>
+
+</body>
+</html>

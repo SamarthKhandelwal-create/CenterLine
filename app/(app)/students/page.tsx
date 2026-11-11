@@ -5,7 +5,9 @@ import { guardian as guardianT, student as studentT, studentGuardian } from '@/d
 import { requireInstructor } from '@/lib/auth/current-user';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
+import { subjectTimesOf } from '@/lib/students/expected-minutes';
 import { StudentsTable } from './students-table';
+import { SubjectTimesPanel } from './subject-times-panel';
 
 export const dynamic = 'force-dynamic';
 
@@ -59,6 +61,11 @@ export default async function StudentsPage() {
           </Link>
         </div>
       </div>
+
+      <SubjectTimesPanel
+        times={subjectTimesOf(centre)}
+        students={rows.map((r) => ({ subjects: r.subjects ?? [], expectedMinutes: r.expectedMinutes }))}
+      />
 
       <StudentsTable
         students={rows.map((r) => ({

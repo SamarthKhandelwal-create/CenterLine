@@ -34,6 +34,13 @@ export const centre = pgTable('centre', {
   timezone: text('timezone').notNull().default('America/New_York'),
   phone: text('phone'),
   closeTime: time('close_time').notNull().default('19:00:00'),
+  /**
+   * The allowance a student gets by subject count when nobody has set one for them:
+   * new students, imports without a minutes column, and "Apply to all students" on
+   * /students. See lib/students/expected-minutes.ts.
+   */
+  oneSubjectMinutes: integer('one_subject_minutes').notNull().default(30),
+  twoSubjectMinutes: integer('two_subject_minutes').notNull().default(60),
 });
 
 export const user = pgTable(

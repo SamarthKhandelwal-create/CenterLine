@@ -328,9 +328,17 @@ Not payroll: no rates, no approvals. See `NOTES.md`.
 
 ### Leaving early
 
-The allowance is 30 minutes per subject, with **5 minutes of grace per subject**. Below
-that — under 25 minutes for one subject, under 50 for two — the kiosk will not check the
-student out. The tile does not fail silently and it does not send them to the front desk:
+The allowance is the student's **Expected minutes**, with **5 minutes of grace per
+subject**. Below that — under 25 minutes for one subject on the default 30/60, under 35
+for two on a 45-minute double session — the kiosk will not check the student out.
+
+Each centre sets its time by subject count under **Time per subject count** on
+`/students` (default 30 and 60). **Apply to all students** re-times every student to
+it, overrides included, after showing how many will change; new students and imports
+without a minutes column use the same figures, and one student can still be given their
+own time on their page. Everything else — the floor timers, the over-time alert, the
+kiosk's early check-out and re-entry rules — reads the student's figure, so there is
+nothing else to change. The tile does not fail silently and it does not send them to the front desk:
 the screen says **Not yet**, names them, and asks them to talk to their instructor.
 
 Nothing is recorded when a check-out is refused. The attendance log is evidence of what
@@ -406,7 +414,8 @@ produces the dated PDF for a review.
 Drop in a CSV or Excel export. The importer finds the header row even when it sits below
 a title banner, maps columns by fuzzy matching, splits `"Last, First"`, and merges the
 one-row-per-subject shape into a single student with several subjects. Re-importing the
-same file changes nothing.
+same file changes nothing — including a time an instructor set by hand, which is only
+recalculated when the file states minutes or the student's subjects change.
 
 Matching uses a `student_import_key` table, because `first_name + last_initial` is not
 unique in a 200-student centre — two "Emma S." must not silently merge. Rows that match

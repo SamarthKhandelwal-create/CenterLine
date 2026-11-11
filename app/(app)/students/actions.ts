@@ -12,7 +12,13 @@ import {
 } from '@/db/schema';
 import { requireInstructor } from '@/lib/auth/current-user';
 import { generateToken, hashToken } from '@/lib/credentials/token';
-import { expectedMinutesFor } from '@/lib/students/expected-minutes';
+import {
+  MAX_EXPECTED_MINUTES,
+  MIN_EXPECTED_MINUTES,
+  expectedMinutesFor,
+  subjectTimesOf,
+} from '@/lib/students/expected-minutes';
+import { applySubjectTimes } from '@/lib/students/subject-times';
 import { checkbox, firstIssue, optionalText, requiredText, textList } from '@/lib/validation/form';
 
 const studentSchema = z.object({
@@ -21,7 +27,7 @@ const studentSchema = z.object({
   subjects: textList(),
   expectedMinutes: z.preprocess(
     (v) => (typeof v === 'string' && v.trim() !== '' ? Number(v) : undefined),
-    z.number().int().min(5).max(480).optional(),
+    z.number().int().min(MIN_EXPECTED_MINUTES).max(MAX_EXPECTED_MINUTES).optional(),
   ),
   status: z.enum(['active', 'inactive']).default('active'),
   releaseMode: z.enum(['guardian_pickup', 'self_release']).default('guardian_pickup'),
@@ -63,8 +69,8 @@ export async function createStudentAction(
       firstName: v.firstName,
       lastInitial: v.lastInitial.slice(0, 1).toUpperCase(),
       subjects,
-      // "30 per subject" is the documented default when nothing is supplied.
-      expectedMinutes: v.expectedMinutes ?? expectedMinutesFor(subjects),
+      // The centre's time for this many subjects when nothing is supplied.
+      expectedMinutes: v.expectedMinutes ?? expectedMinutesFor(subjects, subjectTimesOf(centre)),
       status: v.status,
       releaseMode: v.releaseMode,
     })
@@ -97,7 +103,7 @@ export async function updateStudentAction(
       firstName: v.firstName,
       lastInitial: v.lastInitial.slice(0, 1).toUpperCase(),
       subjects,
-      expectedMinutes: v.expectedMinutes ?? expectedMinutesFor(subjects),
+      expectedMinutes: v.expectedMinutes ?? expectedMinutesFor(subjects, subjectTimesOf(centre)),
       status: v.status,
       releaseMode: v.releaseMode,
     })
@@ -107,6 +113,42 @@ export async function updateStudentAction(
   revalidatePath('/students');
   revalidatePath(`/students/${id.data}`);
   return { ok: true };
+}
+
+const minutesField = (label: string) =>
+  z.preprocess(
+    (v) => (typeof v === 'string' && v.trim() !== '' ? Number(v) : undefined),
+    z
+      .number({ error: `Enter the minutes for ${label}` })
+      .int({ error: `Enter whole minutes for ${label}` })
+      .min(MIN_EXPECTED_MINUTES, { error: `${label} must be at least ${MIN_EXPECTED_MINUTES} minutes` })
+      .max(MAX_EXPECTED_MINUTES, { error: `${label} can be at most ${MAX_EXPECTED_MINUTES} minutes` }),
+  );
+
+const subjectTimesSchema = z.object({
+  oneSubjectMinutes: minutesField('one subject'),
+  twoSubjectMinutes: minutesField('two subjects'),
+});
+
+export type SubjectTimesState = { error?: string; ok?: boolean; changed?: number };
+
+/** Sets the centre's time by subject count and re-times every student to match. */
+export async function applySubjectTimesAction(
+  _prev: SubjectTimesState,
+  formData: FormData,
+): Promise<SubjectTimesState> {
+  const { centre } = await requireInstructor();
+  const parsed = subjectTimesSchema.safeParse({
+    oneSubjectMinutes: formData.get('oneSubjectMinutes'),
+    twoSubjectMinutes: formData.get('twoSubjectMinutes'),
+  });
+  if (!parsed.success) return { error: firstIssue(parsed.error) };
+
+  const changed = await applySubjectTimes(centre.id, parsed.data);
+
+  revalidatePath('/students');
+  revalidatePath('/floor');
+  return { ok: true, changed };
 }
 
 async function issueCredentials(studentId: string, centreId: string) {

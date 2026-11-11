@@ -83,8 +83,11 @@ export function StudentForm({ initial }: { initial?: StudentFormValues }) {
                 min={5}
                 max={480}
                 defaultValue={initial?.expectedMinutes ?? ''}
-                placeholder="30 per subject"
+                placeholder="Centre default"
               />
+              <p className="text-xs text-muted-foreground">
+                Blank uses the centre’s time for their subject count.
+              </p>
             </div>
             <div className="space-y-2">
               <Label htmlFor="status">Status</Label>

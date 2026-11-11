@@ -2,6 +2,7 @@ import 'server-only';
 import { and, eq } from 'drizzle-orm';
 import { db as defaultDb, type Db } from '@/db';
 import {
+  centre as centreT,
   credential as credentialT,
   guardian as guardianT,
   student as studentT,
@@ -10,7 +11,7 @@ import {
   studentSchedule,
 } from '@/db/schema';
 import { generateToken, hashToken } from '@/lib/credentials/token';
-import { expectedMinutesFor } from '@/lib/students/expected-minutes';
+import { DEFAULT_SUBJECT_TIMES, expectedMinutesFor, subjectTimesOf } from '@/lib/students/expected-minutes';
 import { fullNameKey, normalizePhone } from './normalize';
 import type { ImportItem, ImportPlan } from './analyze';
 
@@ -49,6 +50,9 @@ export async function commitImport(
   const result: CommitResult = { created: 0, updated: 0, unchanged: 0, skipped: 0 };
 
   await db.transaction(async (tx) => {
+    const [centreRow] = await tx.select().from(centreT).where(eq(centreT.id, args.centreId)).limit(1);
+    const times = centreRow ? subjectTimesOf(centreRow) : DEFAULT_SUBJECT_TIMES;
+
     for (const [index, item] of args.plan.items.entries()) {
       if (excluded.has(index)) {
         result.skipped += 1;
@@ -90,7 +94,7 @@ export async function commitImport(
             firstName: item.candidate.firstName,
             lastInitial: item.candidate.lastInitial,
             subjects,
-            expectedMinutes: item.candidate.expectedMinutes ?? expectedMinutesFor(subjects),
+            expectedMinutes: item.candidate.expectedMinutes ?? expectedMinutesFor(subjects, times),
             status: item.candidate.status,
             releaseMode: item.candidate.releaseMode ?? 'guardian_pickup',
           })
@@ -128,7 +132,7 @@ export async function commitImport(
         const expectedMinutes =
           item.resolvedExpectedMinutes ??
           item.candidate.expectedMinutes ??
-          (subjects.length > 0 ? expectedMinutesFor(subjects) : null);
+          (subjects.length > 0 ? expectedMinutesFor(subjects, times) : null);
         await tx
           .update(studentT)
           .set({
