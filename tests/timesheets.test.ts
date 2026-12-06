@@ -327,6 +327,7 @@ describe('second reading', () => {
 
   it('never lets the percentage reading contradict an ordinary one that fits', () => {
     const plan = planEntry(sampleCard(), at('2026-11-17', 146, '--89', { marksFallbacks: [percentReadings('--89')!] }));
+    // Four sheets read one mark each, not "89%".
     expect(plan.kind === 'write' && plan.cells.map((c) => c.value)).toEqual(['***', '***', '80', '90']);
   });
 
@@ -384,5 +385,21 @@ describe('KSIS-confirmed matching (strict)', () => {
 
   it('skips a crossed-off name as already entered', () => {
     expect(classifyRow(f({ struckThrough: true }), roster).status).toBe('ignored');
+  });
+});
+
+describe('part of a packet with correct sheets', () => {
+  it('enters only the sheets marked, correct ones as ***', () => {
+    const plan = planEntry(sampleCard(), at('2026-11-17', 146, '--9'));
+    expect(plan.kind === 'write' && plan.cells).toEqual([
+      { col: 6, value: '***' },
+      { col: 7, value: '***' },
+      { col: 8, value: '90' },
+    ]);
+  });
+
+  it('keeps *** when the whole packet is marked', () => {
+    const plan = planEntry(sampleCard(), at('2026-11-17', 146, '--9--'));
+    expect(plan.kind === 'write' && plan.cells.map((c) => c.value)).toEqual(['***', '***', '90', '***', '***']);
   });
 });

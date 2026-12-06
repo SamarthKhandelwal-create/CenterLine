@@ -49,16 +49,18 @@ export function KsisPanel() {
   }, [load]);
 
   const live = s?.job?.live ?? false;
-  const logLength = s?.job?.log.length ?? 0;
+  // Always keep an eye on KSIS: sessions now start on their own (after an upload or a
+  // fix), so the page cannot wait to be told. Faster while one is running.
   useEffect(() => {
-    if (!live) return;
-    const t = setInterval(() => void load(), 3000);
+    const t = setInterval(() => void load(), live ? 3000 : 8000);
     return () => clearInterval(t);
   }, [live, load]);
-  // New log lines mean rows changed: refresh the lists underneath.
+  // Anything that changes the rows — a session starting or ending, a row going in, the
+  // ready count moving — refreshes the lists underneath.
+  const changeKey = s ? `${s.job?.id}:${s.job?.status}:${s.job?.log.length ?? 0}:${s.ready}` : '';
   useEffect(() => {
-    if (logLength) router.refresh();
-  }, [logLength, router]);
+    if (changeKey) router.refresh();
+  }, [changeKey, router]);
 
   async function act(body: object) {
     setBusy(true);

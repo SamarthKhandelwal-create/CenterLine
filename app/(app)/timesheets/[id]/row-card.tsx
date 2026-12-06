@@ -235,7 +235,18 @@ export function RowCard({ uploadId, row, roster }: { uploadId: string; row: RowV
               <input type="checkbox" checked={form.allPerfect} onChange={(e) => setForm({ ...form, allPerfect: e.target.checked })} />
               all correct
             </label>
-            <Button size="sm" disabled={pending} onClick={() => go(() => saveRow(uploadId, row.id, form))}>
+            <Button
+              size="sm"
+              disabled={pending}
+              onClick={() =>
+                go(() => {
+                  // Only what the instructor changed: an untouched field keeps using both readings.
+                  const initial = { chosenGuid: row.chosenGuid ?? '', subject: row.subject, levelSheet: row.levelSheet, marks: row.marks, allPerfect: row.allPerfect };
+                  const changed = Object.fromEntries(Object.entries(form).filter(([k, v]) => initial[k as keyof typeof initial] !== v));
+                  return saveRow(uploadId, row.id, changed);
+                })
+              }
+            >
               {pending ? 'Checking…' : 'Save'}
             </Button>
           </div>

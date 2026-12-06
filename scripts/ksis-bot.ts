@@ -163,7 +163,9 @@ function setDialogPolicy(page: Page, policy: 'refuse' | 'accept') {
   page.removeAllListeners('dialog');
   page.on('dialog', (d) => {
     console.log(`KSIS said: "${d.message()}"`);
-    void (d.type() === 'alert' || policy === 'accept' ? d.accept() : d.dismiss()).catch(() => {});
+    // Discarding unsaved edits is always the safe direction: the bot saves only on purpose.
+    const discard = /NOT BE SAVED/i.test(d.message());
+    void (d.type() === 'alert' || policy === 'accept' || discard ? d.accept() : d.dismiss()).catch(() => {});
   });
 }
 
@@ -396,7 +398,7 @@ function toolbarButton(page: Page, label: 'Save' | 'Clear' | 'Enter Date Range')
   return page.locator(`[data-original-title="${label}"]:visible, [title="${label}"]:visible`).first();
 }
 
-const BUTTON_TEXT: Record<string, string> = { '***': '***', '100': '100%', '90': '90%', '80': '80%', '70': '70%', '69': '69%', '0': '0' };
+const BUTTON_TEXT: Record<string, string> = { '***': '100%', '100': '100%', '90': '90%', '80': '80%', '70': '70%', '69': '69%', '0': '0' };
 
 /** The score pad's button, never the time pad's (both have a "0"). */
 async function scoreButton(page: Page, text: string) {
@@ -644,19 +646,7 @@ async function handleRow(page: Page, original: QueueItem): Promise<'written' | '
     return 'checked';
   }
 
-  // KSIS's *** fills the whole packet and its Clear empties the whole row, so a packet
-  // with *** where only some sheets were marked cannot be typed. Say so, touch nothing.
-  {
-    const packet = plan.to - plan.from + 1;
-    if (plan.cells.some((c) => c.value === '***') && plan.cells.length < packet) {
-      const why = `KSIS's *** button fills all ${packet} sheets of the packet (${plan.from}–${plan.to}), but only ${plan.cells.length} were marked — enter this one by hand in KSIS`;
-      await api('/api/ksis/result', { centreId: CENTRE, rowId: item.rowId, mode, plan: { kind: 'review', reason: why }, confirmed });
-      await report({ log: `${who}: sent to you — ${why}` });
-      return 'held';
-    }
-  }
   backupFile('before', item, before);
-  const before0 = before;
   // Typing problems are caught before anything is saved: leave the card unsaved, send
   // this row to the instructor, and carry on with the others.
   const rowScores = async () =>
@@ -669,45 +659,15 @@ async function handleRow(page: Page, original: QueueItem): Promise<'written' | '
     await report({ log: `${who}: not saved, sent to you — ${detail}` });
     return 'held';
   };
-  // KSIS's *** button fills the whole planned packet at once. So: *** first (if any
-  // sheet was all correct), then the other grades on top, then clear any box of the
-  // packet the student did not do. Every box is checked as it is set.
-  const press = async (col: number, value: string) => {
-    await selectCell(page, plan.row, scoreCol(col));
-    await (await scoreButton(page, BUTTON_TEXT[value]!)).click();
-    await page.waitForTimeout(250);
-    steps.push(`box ${col} ← ${BUTTON_TEXT[value]}: ${await rowScores()}`);
-  };
-  const want = new Map(plan.cells.map((c) => [c.col, c.value as string]));
-  const packetCols: number[] = [];
-  for (let sheet = plan.from; sheet <= plan.to; sheet++) packetCols.push(((sheet - 1) % 10) + 1);
-  const firstStar = plan.cells.find((c) => c.value === '***');
-  if (firstStar) {
-    await press(firstStar.col, '***');
-    for (const col of packetCols) {
-      const v = normaliseScore(await cellValue(page, plan.row, scoreCol(col)));
-      const before = normaliseScore(toCard(before0).find((r) => r.row === plan.row)?.scores[col - 1]);
-      // Boxes outside this row's grades must be as they were, or empty, before we clear them.
-      if (!want.has(col) && v !== '***' && v !== (before ?? null)) return giveUp(`box ${col} shows "${v ?? ''}" after pressing ***`);
-    }
-  }
+  // One box at a time. KSIS's *** button would fill the whole packet, but its 100%
+  // button marks a single box *** — which is what a correct sheet should show.
   for (const cell of plan.cells) {
-    if (cell.value === '***' && firstStar) continue;
-    await press(cell.col, cell.value);
-  }
-  // (With a full packet there is nothing for *** to over-fill; this only runs if KSIS
-  // filled a box it should not have, and then the checks below send the row to the instructor.)
-  if (firstStar && plan.cells.length < packetCols.length) {
-    for (const col of packetCols) {
-      if (want.has(col)) continue;
-      const v = normaliseScore(await cellValue(page, plan.row, scoreCol(col)));
-      const was = normaliseScore(toCard(before0).find((r) => r.row === plan.row)?.scores[col - 1]);
-      if (v === was) continue;
-      await selectCell(page, plan.row, scoreCol(col));
-      await toolbarButton(page, 'Clear').click({ timeout: 10_000 });
-      await page.waitForTimeout(300);
-      steps.push(`box ${col} ← Clear: ${await rowScores()}`);
-    }
+    await selectCell(page, plan.row, scoreCol(cell.col));
+    await (await scoreButton(page, BUTTON_TEXT[cell.value]!)).click();
+    await page.waitForTimeout(250);
+    steps.push(`box ${cell.col} ← ${BUTTON_TEXT[cell.value]}: ${await rowScores()}`);
+    const got = normaliseScore(await cellValue(page, plan.row, scoreCol(cell.col)));
+    if (got !== cell.value) return giveUp(`box ${cell.col} shows "${got ?? ''}" after pressing ${BUTTON_TEXT[cell.value]}`);
   }
   for (const cell of plan.cells) {
     const got = normaliseScore(await cellValue(page, plan.row, scoreCol(cell.col)));

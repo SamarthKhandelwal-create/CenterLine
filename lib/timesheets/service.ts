@@ -133,6 +133,8 @@ export type RowSnapshot = {
   allowPartial: boolean;
   issues: string[];
   warnings: string[];
+  /** What the instructor had typed over the readings at this version (null = nothing). */
+  overrides?: { subject: string | null; levelSheet: string | null; marks: string | null };
 };
 
 export function snapshotOf(row: TimesheetRow): RowSnapshot {
@@ -150,6 +152,7 @@ export function snapshotOf(row: TimesheetRow): RowSnapshot {
     allowPartial: row.allowPartial,
     issues: row.issues as string[],
     warnings: row.warnings as string[],
+    overrides: { subject: row.subject, levelSheet: row.levelSheet, marks: row.marks },
   };
 }
 
@@ -538,7 +541,9 @@ export async function revertRow(centreId: string, rowId: string, version: number
   const s = v.snapshot as RowSnapshot;
   const updated = await reclassify(
     row,
-    { chosenGuid: s.chosenGuid, subject: s.subject, levelSheet: s.levelSheet, marks: s.marks, allPerfect: s.allPerfect, targetDate: s.targetDate, allowPartial: s.allowPartial },
+    s.overrides
+      ? { chosenGuid: s.chosenGuid, subject: s.overrides.subject, levelSheet: s.overrides.levelSheet, marks: s.overrides.marks, allPerfect: s.allPerfect, targetDate: s.targetDate, allowPartial: s.allowPartial }
+      : { chosenGuid: s.chosenGuid, subject: s.subject, levelSheet: s.levelSheet, marks: s.marks, allPerfect: s.allPerfect, targetDate: s.targetDate, allowPartial: s.allowPartial },
     'revert',
     `Reverted to version ${version}`,
     actor,
