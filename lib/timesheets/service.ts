@@ -33,7 +33,44 @@ export async function loadRoster(centreId: string): Promise<RosterStudent[]> {
 
 export async function loadAliases(centreId: string): Promise<Aliases> {
   const rows = await db.select({ written: ksisAlias.written, guid: ksisAlias.studentGuid }).from(ksisAlias).where(eq(ksisAlias.centreId, centreId));
-  return new Map(rows.map((r) => [r.written, r.guid]));
+  return new Map(rows.filter((r) => r.guid !== NON_STUDENT).map((r) => [r.written, r.guid]));
+}
+
+/**
+ * The instructor's list of students who come to the centre but are not in KSIS. Kept
+ * in the same table as remembered spellings, marked with an empty student id.
+ */
+const NON_STUDENT = '';
+
+export async function loadNonStudents(centreId: string): Promise<string[]> {
+  const rows = await db
+    .select({ name: ksisAlias.studentName })
+    .from(ksisAlias)
+    .where(and(eq(ksisAlias.centreId, centreId), eq(ksisAlias.studentGuid, NON_STUDENT)));
+  return rows.map((r) => r.name).sort();
+}
+
+/** Replaces the list (one name per line; anything after a space-separated "M"/"R" is ignored), then re-checks waiting rows. */
+export async function saveNonStudents(centreId: string, text: string, actor: string): Promise<number> {
+  const names = [
+    ...new Set(
+      text
+        .split(/\n/)
+        .map((l) => l.replace(/\b(M|R)(\s*,\s*(M|R))?\s*$/i, '').trim())
+        .filter((l) => normaliseName(l)),
+    ),
+  ];
+  await db.transaction(async (tx) => {
+    await tx.delete(ksisAlias).where(and(eq(ksisAlias.centreId, centreId), eq(ksisAlias.studentGuid, NON_STUDENT)));
+    if (names.length) {
+      await tx
+        .insert(ksisAlias)
+        .values(names.map((n) => ({ centreId, written: `~${normaliseName(n)}`, studentGuid: NON_STUDENT, studentName: n, createdBy: actor })))
+        .onConflictDoNothing();
+    }
+  });
+  await recheckWaiting(centreId, true);
+  return names.length;
 }
 
 /** "12/2/26" -> "2026-12-02". Null when it is not a date. */
@@ -168,7 +205,7 @@ export async function processUpload(uploadId: string): Promise<void> {
     }),
   );
 
-  const [roster, aliases] = await Promise.all([loadRoster(upload.centreId), loadAliases(upload.centreId)]);
+  const [roster, aliases, nonStudents] = await Promise.all([loadRoster(upload.centreId), loadAliases(upload.centreId), loadNonStudents(upload.centreId)]);
   const failed: string[] = [];
   let inputTokens = 0;
   let outputTokens = 0;
@@ -193,7 +230,7 @@ export async function processUpload(uploadId: string): Promise<void> {
     kept.forEach((raw, k) => {
       const secondRead = partners[k] ?? null;
       const base = { raw, secondRead, levelSheet: null, marks: null, subject: null, allPerfect: raw.marksIsSingleLine };
-      const c = classifyRow(fieldsOf(base), roster, null, aliases, secondFieldsOf(base));
+      const c = classifyRow(fieldsOf(base), roster, null, aliases, secondFieldsOf(base), nonStudents);
       toInsert.push({
         uploadId,
         centreId: upload.centreId,
@@ -302,8 +339,8 @@ async function reclassify(row: TimesheetRow, edit: RowEdit, action: string, summ
     allPerfect: edit.allPerfect ?? row.allPerfect,
     chosenGuid: edit.chosenGuid !== undefined ? edit.chosenGuid : row.chosenGuid,
   };
-  const [roster, aliases] = await Promise.all([loadRoster(row.centreId), loadAliases(row.centreId)]);
-  const c = classifyRow(fieldsOf(merged), roster, merged.chosenGuid, aliases, secondFieldsOf(merged));
+  const [roster, aliases, nonStudents] = await Promise.all([loadRoster(row.centreId), loadAliases(row.centreId), loadNonStudents(row.centreId)]);
+  const c = classifyRow(fieldsOf(merged), roster, merged.chosenGuid, aliases, secondFieldsOf(merged), nonStudents);
 
   const siblings = await db
     .select()
@@ -535,13 +572,16 @@ export async function cancelUndo(centreId: string, rowId: string, actor: string)
 }
 
 /** After a roster read: everything still waiting on a match gets another try. */
-export async function recheckWaiting(centreId: string): Promise<number> {
+export async function recheckWaiting(centreId: string, includeReady = false): Promise<number> {
   const waiting = await db
     .select()
     .from(timesheetRow)
-    .where(and(eq(timesheetRow.centreId, centreId), inArray(timesheetRow.status, ['needs_review', 'unmatched'])));
+    .where(and(eq(timesheetRow.centreId, centreId), inArray(timesheetRow.status, includeReady ? ['ready', 'needs_review', 'unmatched'] : ['needs_review', 'unmatched'])));
   let changed = 0;
   for (const r of waiting) {
+    // Rows the KSIS check already held (or moved) were decided by the score card, not
+    // by the student list; a fresh list does not change them.
+    if (r.ksisPlan) continue;
     const before = r.status;
     const u = await reclassify(r, {}, 'edit', 'Re-checked against the updated KSIS student list', 'KSIS bot');
     if (u.status !== before) changed++;
@@ -565,10 +605,10 @@ export type QueueItem = {
    */
   shortlist?: ShortlistEntry[];
   /**
-   * Card rows already filled by the bot from other time-sheet rows, per
+   * Days already filled by the bot from other time-sheet rows, per
    * "studentGuid:classId" — so a packet repeated by plan goes on its next row.
    */
-  usedRows: Record<string, number[]>;
+  usedDates: Record<string, string[]>;
 };
 
 export type UndoItem = {
@@ -610,8 +650,8 @@ export async function buildQueue(centreId: string): Promise<{ items: QueueItem[]
     .from(ksisChange)
     .where(and(eq(ksisChange.centreId, centreId), inArray(ksisChange.status, ['applied', 'undo_requested'])));
   const usedFor = (rowId: string) => {
-    const out: Record<string, number[]> = {};
-    for (const a of applied) if (a.rowId !== rowId) (out[`${a.guid}:${a.classId}`] ??= []).push(a.cardRow);
+    const out: Record<string, string[]> = {};
+    for (const a of applied) if (a.rowId !== rowId) (out[`${a.guid}:${a.classId}`] ??= []).push(a.cardDate);
     return out;
   };
 
@@ -632,7 +672,7 @@ export async function buildQueue(centreId: string): Promise<{ items: QueueItem[]
       rowId: row.id,
       updatedAt: row.updatedAt.toISOString(),
       subject,
-      usedRows: usedFor(row.id),
+      usedDates: usedFor(row.id),
     };
     const input: EntryInput = {
       classDate: row.classDate ?? classDate,
@@ -746,7 +786,9 @@ export async function recordBotResult(centreId: string, r: BotResult): Promise<{
     const [u] = await set({ status: 'needs_review', issues: [r.plan.reason], suggestedDate: r.plan.suggestedDate ?? null, ksisPlan: r.plan });
     if (u) await addVersion(db, u, 'ksis_held', `Held by the KSIS check: ${r.plan.reason}`, 'KSIS bot');
   } else if (r.mode === 'check') {
-    await set({ ksisPlan: r.plan });
+    // A preview is not a change to the row: leave updatedAt alone, or the bot (which
+    // re-checks rows whose updatedAt moved) would check the same row forever.
+    await db.update(timesheetRow).set({ ksisPlan: r.plan }).where(eq(timesheetRow.id, row.id));
   } else {
     const warnings = [...new Set([...((row.warnings as string[]) ?? []), ...r.plan.warnings])];
     const status = r.plan.kind === 'write' ? 'entered' : 'already_entered';

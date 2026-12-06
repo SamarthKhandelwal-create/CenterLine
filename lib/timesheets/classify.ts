@@ -1,4 +1,4 @@
-import { matchStudent, normaliseName, type MatchCandidate, type MatchResult, type RosterStudent } from './match';
+import { matchStudent, nameSimilarity, normaliseName, type MatchCandidate, type MatchResult, type RosterStudent } from './match';
 import { parseLevelSheet, parseMarks, repairLevelSheet, type LevelSheet, type Subject } from './notation';
 
 /**
@@ -41,6 +41,8 @@ export type ShortlistEntry = {
   levelSheets: LevelSheet[];
   /** The student is certain; only the written level is in doubt (a misread, or a practice packet). */
   trustSheetNumber?: boolean;
+  /** How closely the written name matches this student (1 = exactly). */
+  nameScore?: number;
 };
 
 export type Classification = {
@@ -71,6 +73,8 @@ export function classifyRow(
   aliases: Aliases = new Map(),
   /** An independent second reading of the same row, when there is one. */
   second?: RowFields | null,
+  /** Names the instructor listed as students who are not in KSIS. */
+  nonStudents: string[] = [],
 ): Classification {
   if ((fields.struckThrough || second?.struckThrough) && !chosenGuid) {
     return {
@@ -85,6 +89,27 @@ export function classifyRow(
       warnings: ['Name crossed off on the sheet — already entered, so skipped'],
       candidates: [],
     };
+  }
+  // On the centre's own list of students who are not in KSIS: straight to Not in KSIS,
+  // unless the name is exactly a KSIS student's (the list is matched loosely).
+  if (!chosenGuid && nonStudents.length) {
+    const names = [fields.name, second?.name].filter((x): x is string => !!x && !!normaliseName(x));
+    const listed = nonStudents.find((n) => names.some((w) => nameSimilarity(w, n) >= 0.8));
+    const exactKsis = roster.some((s) => names.some((w) => nameSimilarity(w, s.name) >= 0.95));
+    if (listed && !exactKsis) {
+      return {
+        status: 'unmatched',
+        confirm: 'none',
+        subject: asSubject(fields.subject),
+        studentGuid: null,
+        classId: null,
+        studentName: null,
+        shortlist: [],
+        issues: [`${listed} is on the centre's list of students not in KSIS`],
+        warnings: [],
+        candidates: [],
+      };
+    }
   }
   const issues: string[] = [];
   const warnings: string[] = [];
@@ -148,6 +173,7 @@ export function classifyRow(
           classId: c.enrolment!.classId,
           studentName: c.student.name,
           levelSheets: readingsFor(levelTexts, s, c.enrolment!.level).exact.concat(readingsFor(levelTexts, s, c.enrolment!.level).repaired),
+          nameScore: Math.round(c.nameScore * 100) / 100,
           s,
         }))
         .filter((e) => e.levelSheets.length > 0)
@@ -202,7 +228,14 @@ export function classifyRow(
     } else if (r.otherLevel.length) {
       // Not the student's KSIS level: a practice packet, or the student has moved up.
       confirm = 'plan';
-      shortlist = [{ studentGuid: pick.student.studentGuid, classId: pick.classId, studentName: pick.student.name, levelSheets: r.otherLevel, trustSheetNumber: true }];
+      // Also the bare sheet number ("A126" for a 2A student is likely 2A 126): the KSIS check
+      // only accepts it if it is exactly the packet planned for that student that day.
+      const bare = levelTexts
+        .map((t) => /(\d{1,3})\s*[ab]?\s*$/i.exec(t)?.[1])
+        .filter((d): d is string => !!d)
+        .map((d) => ({ level: pick!.level, sheet: Number(d) }))
+        .filter((ls) => ls.sheet >= 1 && ls.sheet <= 200 && !r.otherLevel.some((o) => o.sheet === ls.sheet && o.level === ls.level));
+      shortlist = [{ studentGuid: pick.student.studentGuid, classId: pick.classId, studentName: pick.student.name, levelSheets: [...r.otherLevel, ...bare], trustSheetNumber: true, nameScore: 1 }];
       warnings.push(
         `Level ${[...new Set(r.otherLevel.map((x) => x.level))].join(' or ')} is not ${pick.student.name}'s level in the KSIS student list (${pick.level}); entered only if KSIS has this packet planned that day — otherwise it is probably a practice packet`,
       );

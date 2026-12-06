@@ -7,7 +7,6 @@ import { requireInstructor } from '@/lib/auth/current-user';
 import { loadRoster, fieldsOf } from '@/lib/timesheets/service';
 import type { ExtractedRow } from '@/lib/timesheets/extract';
 import type { Candidate } from '@/lib/timesheets/classify';
-import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { KsisPanel } from '../ksis-panel';
 import { ClassDateForm, RowCard, type ChangeView, type RowView, type VersionView } from './row-card';
 
@@ -121,7 +120,7 @@ export default async function TimesheetUploadPage({ params }: { params: Promise<
           </Link>
           <h1 className="text-2xl font-semibold tracking-tight">{upload.fileName}</h1>
           <p className="text-sm text-muted-foreground">
-            {upload.pageCount} pages · read by {upload.model}
+            {upload.pageCount} {upload.pageCount === 1 ? 'page' : 'pages'}
             {written.length > 0 && <> · date written on the sheets: {written.join(', ')}</>}
           </p>
           {upload.error && <p className="text-sm text-red-700">{upload.error}</p>}
@@ -157,19 +156,26 @@ export default async function TimesheetUploadPage({ params }: { params: Promise<
         const list = views.filter((v) => v.status === s.status);
         if (list.length === 0) return null;
         return (
-          <Card key={s.status}>
-            <CardHeader>
-              <CardTitle className="text-base">
-                {s.title} ({list.length})
-              </CardTitle>
-              {s.blurb && <p className="text-sm text-muted-foreground">{s.blurb}</p>}
-            </CardHeader>
-            <CardContent className="space-y-2">
+          // Each section folds away; "Needs you" starts open because that is where the work is.
+          <details key={s.status} open={s.status === 'needs_review'} className="group rounded-lg border bg-card shadow-sm">
+            <summary className="flex cursor-pointer list-none items-start justify-between gap-3 p-6 [&::-webkit-details-marker]:hidden">
+              <div>
+                <h2 className="text-base font-semibold leading-none tracking-tight">
+                  {s.title} ({list.length})
+                </h2>
+                {s.blurb && <p className="mt-1.5 text-sm text-muted-foreground">{s.blurb}</p>}
+              </div>
+              <span className="mt-0.5 shrink-0 text-sm text-muted-foreground">
+                <span className="group-open:hidden">Show ▾</span>
+                <span className="hidden group-open:inline">Hide ▴</span>
+              </span>
+            </summary>
+            <div className="space-y-2 px-6 pb-6">
               {list.map((v) => (
                 <RowCard key={v.id} uploadId={upload.id} row={v} roster={rosterOptions} />
               ))}
-            </CardContent>
-          </Card>
+            </div>
+          </details>
         );
       })}
     </div>

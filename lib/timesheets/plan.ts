@@ -67,8 +67,8 @@ export type EntryInput = {
    * alone when it is exactly the packet planned for the sheet's date (a misread level).
    */
   trustSheetNumber?: boolean;
-  /** Card rows already filled from other rows of this scan (a packet repeated by plan). */
-  usedRows?: number[];
+  /** Days (YYYY-MM-DD) already filled by the bot from other rows (a packet repeated by plan). */
+  usedDates?: string[];
 };
 
 export type CellWrite = { col: number; value: KsisScore };
@@ -99,7 +99,7 @@ const STRICT_AHEAD_DAYS = 7;
 export function planEntry(card: CardRow[], input: EntryInput): EntryPlan {
   if (input.levelSheets.length === 0) return { kind: 'review', reason: 'No level and sheet number could be read' };
   const classDate = input.classDate;
-  const used = new Set(input.usedRows ?? []);
+  const used = new Set(input.usedDates ?? []);
 
   // Where on the card could this be? A planned packet that contains the written sheet
   // (students can start partway through a packet), at the written level — or, for a
@@ -109,7 +109,7 @@ export function planEntry(card: CardRow[], input: EntryInput): EntryPlan {
   const back = input.strict ? STRICT_BACK_DAYS : BACK_DAYS;
   const ahead = input.strict ? STRICT_AHEAD_DAYS : AHEAD_DAYS;
   for (const r of card) {
-    if (r.from == null || r.to == null || used.has(r.row)) continue;
+    if (r.from == null || r.to == null || used.has(r.date)) continue;
     const d = days(classDate, r.date);
     if (input.targetDate ? r.date !== input.targetDate : d > ahead || -d > back) continue;
     for (const ls of input.levelSheets) {
@@ -122,7 +122,7 @@ export function planEntry(card: CardRow[], input: EntryInput): EntryPlan {
     }
   }
   if (!options.length && input.trustSheetNumber && !input.targetDate) {
-    for (const r of card) if (r.date === classDate && !used.has(r.row) && input.levelSheets.some((ls) => ls.sheet === r.from)) options.push({ row: r, start: r.from!, how: 'level', dist: 0 });
+    for (const r of card) if (r.date === classDate && !used.has(r.date) && input.levelSheets.some((ls) => ls.sheet === r.from)) options.push({ row: r, start: r.from!, how: 'level', dist: 0 });
   }
   if (!options.length) return explainNoMatch(card, input);
   // The sheet's own date first, then the most recent past, then the near future;

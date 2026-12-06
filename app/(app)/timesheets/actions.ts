@@ -5,7 +5,7 @@ import { and, eq } from 'drizzle-orm';
 import { db } from '@/db';
 import { ksisAlias, timesheetUpload } from '@/db/schema';
 import { requireInstructor } from '@/lib/auth/current-user';
-import { applyNote, cancelUndo, editRow, requestUndo, revertRow, setIgnored, type RowEdit } from '@/lib/timesheets/service';
+import { applyNote, cancelUndo, editRow, requestUndo, revertRow, saveNonStudents, setIgnored, type RowEdit } from '@/lib/timesheets/service';
 
 // Every action here re-checks that the caller is the centre's instructor, on the
 // server, whatever the page showed them.
@@ -86,6 +86,15 @@ export async function setClassDate(uploadId: string, classDate: string): Promise
     .set({ classDate })
     .where(and(eq(timesheetUpload.id, uploadId), eq(timesheetUpload.centreId, centre.id)));
   revalidatePath(`/timesheets/${uploadId}`);
+}
+
+/** The instructor's list of students who are not in KSIS, one per line. */
+export async function setNonStudents(text: string): Promise<{ saved: number }> {
+  const { centre, user } = await requireInstructor();
+  const saved = await saveNonStudents(centre.id, text, user.name);
+  revalidatePath('/timesheets/unmatched');
+  revalidatePath('/timesheets');
+  return { saved };
 }
 
 export async function forgetSpelling(written: string): Promise<void> {

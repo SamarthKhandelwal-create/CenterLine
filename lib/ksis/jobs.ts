@@ -10,7 +10,7 @@ import type { KsisJob } from '@/db/schema';
 /**
  * KSIS sessions, started from the Time sheets page. A session is the KSIS bot running
  * on this computer in its own browser window: the instructor signs in to KSIS there
- * (every time — nothing is remembered), the bot refreshes the student list, works
+ * (once — its window keeps KSIS's sign-in until KSIS ends it), the bot refreshes the student list, works
  * through the ready rows, then keeps watching for rows the instructor finishes
  * reviewing until the window is closed, Stop is pressed, or it has been idle a while.
  */
@@ -37,9 +37,15 @@ export async function currentJob(centreId: string): Promise<KsisJob | null> {
   return job ?? null;
 }
 
-export async function startSession(centreId: string, startedBy: string, mode: 'check' | 'enter', appUrl: string): Promise<KsisJob> {
+export async function startSession(centreId: string, centreName: string, startedBy: string, mode: 'check' | 'enter', appUrl: string): Promise<KsisJob> {
   const existing = await currentJob(centreId);
   if (existing && isLive(existing)) throw new Error('A KSIS session is already open. Use it, or press Stop first.');
+  // One KSIS session on this computer at a time, across centres: KSIS allows one
+  // session per account, and a second would sign the first out.
+  const others = await db.select().from(ksisJob).where(inArray(ksisJob.status, LIVE));
+  if (others.some((j) => j.centreId !== centreId && isLive(j))) {
+    throw new Error('A KSIS session for the other centre is open. Stop it there first.');
+  }
   if (!process.env.KSIS_BOT_SECRET) throw new Error('KSIS_BOT_SECRET is not set in .env.local.');
 
   const [job] = await db.insert(ksisJob).values({ centreId, mode, startedBy, log: [`Started by ${startedBy}`] }).returning();
@@ -57,7 +63,7 @@ export async function startSession(centreId: string, startedBy: string, mode: 'c
     cwd,
     detached: true,
     stdio: ['ignore', out, out],
-    env: { ...process.env, APP_URL: appUrl, KSIS_CENTRE_ID: centreId, KSIS_JOB_ID: job.id },
+    env: { ...process.env, APP_URL: appUrl, KSIS_CENTRE_ID: centreId, KSIS_CENTRE_NAME: centreName, KSIS_JOB_ID: job.id },
   });
   child.unref();
   return job;

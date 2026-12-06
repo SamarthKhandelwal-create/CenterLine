@@ -257,9 +257,9 @@ describe('planEntry', () => {
 
   it('puts a repeated packet on its next planned row', () => {
     const card = [...sampleCard(), { row: 4, date: '2026-11-24', ch: 'C', level: 'C', from: 146, to: 150, scores: Array<string | null>(10).fill(null) }];
-    const second = planEntry(card, at('2026-11-24', 146, '-----', { usedRows: [] }));
+    const second = planEntry(card, at('2026-11-24', 146, '-----', { usedDates: [] }));
     expect(second.kind === 'write' && second.row).toBe(4);
-    const notTheFirst = planEntry(card, at('2026-11-17', 146, '-----', { usedRows: [0] }));
+    const notTheFirst = planEntry(card, at('2026-11-17', 146, '-----', { usedDates: ['2026-11-17'] }));
     expect(notTheFirst.kind === 'write' && notTheFirst.row).toBe(4);
   });
 
@@ -368,7 +368,8 @@ describe('KSIS-confirmed matching (strict)', () => {
   it('sends a level KSIS does not list (practice packet or level-up) to the KSIS check', () => {
     const c = classifyRow(f({ name: 'Mina', levelSheet: 'B21', marks: '-----' }), roster);
     expect(c.confirm).toBe('plan');
-    expect(c.shortlist[0]?.levelSheets).toEqual([{ level: 'B', sheet: 21 }]);
+    // As written (B 21), and the bare sheet number at the student's own level (A 21) in case the level was misread.
+    expect(c.shortlist[0]?.levelSheets).toEqual([{ level: 'B', sheet: 21 }, { level: 'A', sheet: 21 }]);
   });
 
   it('confirms an uncertain student only within a week of the sheet date, from the first sheet', () => {

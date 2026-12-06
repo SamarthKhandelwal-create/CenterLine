@@ -100,8 +100,8 @@ export function KsisPanel() {
               )}
             </p>
             <p className="text-muted-foreground">
-              Either button opens a separate KSIS window. Sign in there yourself — CenterLine never stores your KSIS
-              password. Only grades are ever changed.
+              Either button opens a separate KSIS window. The first time, sign in there; after that it stays signed in
+              until KSIS ends the session. CenterLine never sees your KSIS password. Only grades are ever changed.
             </p>
             {!confirming ? (
               <div className="flex flex-wrap gap-2">

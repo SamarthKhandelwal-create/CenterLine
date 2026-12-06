@@ -3,7 +3,9 @@ import { desc, eq } from 'drizzle-orm';
 import { db } from '@/db';
 import { timesheetUnmatched } from '@/db/schema';
 import { requireInstructor } from '@/lib/auth/current-user';
-import { Card, CardContent } from '@/components/ui/card';
+import { loadNonStudents } from '@/lib/timesheets/service';
+import { NonStudentsForm } from './non-students-form';
+import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 
 export const dynamic = 'force-dynamic';
@@ -22,6 +24,7 @@ export default async function UnmatchedPage() {
     .where(eq(timesheetUnmatched.centreId, centre.id))
     .orderBy(desc(timesheetUnmatched.classDate), desc(timesheetUnmatched.createdAt))
     .limit(500);
+  const nonStudents = await loadNonStudents(centre.id);
 
   return (
     <div className="space-y-4">
@@ -38,6 +41,18 @@ export default async function UnmatchedPage() {
           Download this list (CSV)
         </a>
       </div>
+      <Card>
+        <CardHeader>
+          <CardTitle className="text-base">Students who are not in KSIS ({nonStudents.length})</CardTitle>
+          <p className="text-sm text-muted-foreground">
+            Students who come to the centre but are not in KSIS. Their rows go straight to this page and are never
+            entered. Close misspellings count too.
+          </p>
+        </CardHeader>
+        <CardContent>
+          <NonStudentsForm initial={nonStudents} />
+        </CardContent>
+      </Card>
       <Card>
         <CardContent className="pt-6">
           <Table>

@@ -55,8 +55,9 @@ export default async function TimesheetsHelpPage() {
           </li>
           <li>
             Press <strong>Enter into KSIS</strong>, then <strong>Yes, enter grades</strong>. A separate browser window
-            opens on KSIS. <strong>Sign in to KSIS there yourself</strong> — CenterLine never sees or stores your KSIS
-            password, so you sign in every time.
+            opens on KSIS. The first time, <strong>sign in to KSIS there</strong>; after that it stays signed in until
+            KSIS ends the session (after a while, or if you sign in to KSIS somewhere else). CenterLine never sees or
+            stores your KSIS password.
           </li>
           <li>
             Watch the KSIS box on the CenterLine page: each student appears as their grades go in. Rows CenterLine
@@ -228,7 +229,7 @@ export default async function TimesheetsHelpPage() {
 
       <Section id="safety" title="8. What protects KSIS">
         <ul className="list-disc space-y-1 pl-5">
-          <li>You sign in to KSIS yourself every session. No password is stored.</li>
+          <li>You sign in to KSIS yourself, in the bot&apos;s own window. CenterLine never sees or stores the password; the window only keeps KSIS&apos;s own sign-in.</li>
           <li>Only grade boxes are ever changed. If anything else on the Score Card would change, the bot leaves the page without saving.</li>
           <li>Every KSIS request that would change something is blocked, except the single Save for that student.</li>
           <li>Before touching a Score Card it saves a full copy of it. After saving, it reopens the card and checks that only the planned grades changed.</li>
@@ -249,13 +250,6 @@ export default async function TimesheetsHelpPage() {
           ]}
         />
       </Section>
-
-      <Section id="cost" title="10. Cost">
-        <p>
-          Reading uses Claude, billed to the centre&apos;s Anthropic account: about 11 cents a page for both readings, so
-          roughly 75 cents for a seven-page day. The cost of each scan is shown in the Scans list.
-        </p>
-      </Section>
     </div>
   );
 }
@@ -271,7 +265,6 @@ function Toc() {
     ['undo', 'Fixing mistakes: history, revert and undo'],
     ['safety', 'What protects KSIS'],
     ['trouble', 'Troubleshooting'],
-    ['cost', 'Cost'],
   ];
   return (
     <Card>

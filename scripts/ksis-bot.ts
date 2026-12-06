@@ -1,8 +1,9 @@
 /**
  * The KSIS bot. Started by CenterLine when the instructor presses "Check against KSIS"
- * or "Enter into KSIS" on the Time sheets page — nobody runs this by hand. It opens a
- * fresh browser window; the instructor signs in to KSIS there themselves, every time
- * (no password or login is ever stored). Then it:
+ * or "Enter into KSIS" on the Time sheets page — nobody runs this by hand. It opens its
+ * own browser window with a saved profile (.ksis-profile on this computer), so once the
+ * instructor has signed in to KSIS there, later sessions start signed in until KSIS
+ * itself ends the session. CenterLine never sees or stores the KSIS password. Then it:
  *   1. reads the KSIS student list (read only) so name matching is current,
  *   2. works through every ready row, and every Undo the instructor asked for,
  *   3. keeps watching: rows the instructor finishes reviewing are entered as they
@@ -28,8 +29,8 @@
  *   only with the same before/after checks.
  */
 import '../db/load-env';
-import { chromium, type Browser, type Page } from 'playwright';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { chromium, type BrowserContext, type Page } from 'playwright';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { planEntry, normaliseScore, type CardRow, type EntryPlan } from '../lib/timesheets/plan';
 import type { QueueItem, UndoItem } from '../lib/timesheets/service';
@@ -40,6 +41,25 @@ const SECRET = process.env.KSIS_BOT_SECRET ?? '';
 const CENTRE = process.env.KSIS_CENTRE_ID ?? '';
 const JOB = process.argv[2] ?? process.env.KSIS_JOB_ID ?? '';
 const BACKUPS = join(process.cwd(), '.ksis-backups');
+const CENTRE_NAME = process.env.KSIS_CENTRE_NAME ?? '';
+/** The bot's own browser profile, one per centre: keeps KSIS's sign-in between sessions. Gitignored. */
+const PROFILE = join(process.cwd(), '.ksis-profile', CENTRE || 'default');
+/**
+ * KSIS signs in with a session cookie, which a browser drops when it closes. Saving the
+ * cookies here (on this computer only, in the gitignored profile folder) and putting
+ * them back at the next start is what lets a later session begin signed in.
+ */
+const SIGN_IN_FILE = join(PROFILE, 'ksis-sign-in.json');
+
+async function rememberSignIn(ctx: BrowserContext) {
+  try {
+    mkdirSync(PROFILE, { recursive: true });
+    const state = await ctx.storageState();
+    writeFileSync(SIGN_IN_FILE, JSON.stringify({ cookies: state.cookies.filter((c) => c.domain.includes('kumon.com')) }), { mode: 0o600 });
+  } catch {
+    // Not remembering only means signing in again next time.
+  }
+}
 const LOGIN_TIMEOUT_MS = 15 * 60_000;
 const IDLE_TIMEOUT_MS = 30 * 60_000;
 const POLL_MS = 10_000;
@@ -81,10 +101,18 @@ async function report(update: { status?: string; message?: string | null; log?: 
 const firewall = { armed: false, allowWrites: 0, writes: [] as string[], blocked: [] as string[] };
 let windowClosed = false;
 
-async function openKsis(): Promise<{ browser: Browser; page: Page }> {
-  // A fresh, empty browser every session: no saved login, so KSIS always asks.
-  const browser = await chromium.launch({ headless: false });
-  const ctx = await browser.newContext({ viewport: { width: 1400, height: 900 } });
+async function openKsis(): Promise<{ browser: BrowserContext; page: Page }> {
+  // A saved profile, so KSIS's own sign-in carries over from the last session.
+  const ctx = await chromium.launchPersistentContext(PROFILE, { headless: false, viewport: { width: 1400, height: 900 } });
+  const browser = ctx;
+  if (existsSync(SIGN_IN_FILE)) {
+    try {
+      const saved = JSON.parse(readFileSync(SIGN_IN_FILE, 'utf8')) as { cookies: Parameters<BrowserContext['addCookies']>[0] };
+      if (saved.cookies?.length) await ctx.addCookies(saved.cookies);
+    } catch {
+      // A damaged file just means signing in again.
+    }
+  }
   await ctx.route(`${KSIS}/api/**`, async (route) => {
     const req = route.request();
     const url = req.url().split('?')[0] ?? '';
@@ -98,9 +126,9 @@ async function openKsis(): Promise<{ browser: Browser; page: Page }> {
     firewall.writes.push(`${req.method()} ${url}`);
     return route.continue();
   });
-  const page = await ctx.newPage();
+  const page = ctx.pages()[0] ?? (await ctx.newPage());
   page.on('close', () => (windowClosed = true));
-  browser.on('disconnected', () => (windowClosed = true));
+  ctx.on('close', () => (windowClosed = true));
   setDialogPolicy(page, 'refuse');
   await page.goto(`${KSIS}/#!/home`);
   return { browser, page };
@@ -115,14 +143,53 @@ function setDialogPolicy(page: Page, policy: 'refuse' | 'accept') {
   });
 }
 
+/**
+ * KSIS shows which centre it is working on ("Center  MASON - WEST"). Entering one
+ * centre's sheets into another centre's KSIS is the worst mistake available here, so
+ * the words of KSIS's centre must all appear in the CenterLine centre's name.
+ */
+async function checkKsisCentre(page: Page) {
+  const label = await page.evaluate(() => {
+    const leaf = [...document.querySelectorAll('*')].find((e) => e.childElementCount === 0 && e.textContent?.trim() === 'Center');
+    const box = leaf?.parentElement;
+    return box ? (box as HTMLElement).innerText.replace(/^\s*Center\s*/, '').split('\n')[0]!.trim() : '';
+  });
+  if (!label) throw new Halt('Could not read which centre KSIS is showing');
+  // Every distinctive word (4+ letters) of KSIS's centre must be in ours: "MASON - WEST"
+  // needs MASON and WEST, so it can never pass for a Mason East; "LIBERTY TWP" needs
+  // only LIBERTY, so an abbreviation does not cause a false stop.
+  const words = label.toUpperCase().split(/[^A-Z]+/).filter((w) => w.length >= 4);
+  const ours = CENTRE_NAME.toUpperCase().replace(/[^A-Z]/g, '');
+  if (!words.length || !words.every((w) => ours.includes(w))) {
+    throw new Stopped(
+      `KSIS is set to "${label}", but this is ${CENTRE_NAME}. In KSIS, switch to the right centre (Tools → Change Center Database), then start again.`,
+    );
+  }
+  await report({ log: `KSIS centre: ${label}. Matches ${CENTRE_NAME}.` });
+}
+
 async function waitForLogin(page: Page) {
-  await report({ status: 'waiting_login', message: 'Sign in to KSIS in the window that just opened.', log: 'Opened KSIS. Waiting for you to sign in.' });
+  // Already signed in from a previous session? Then there is nothing to wait for.
+  for (let i = 0; i < 10; i++) {
+    if (await page.getByText('Enter ReportB', { exact: true }).isVisible().catch(() => false)) {
+      firewall.armed = true;
+      await report({ log: 'Already signed in to KSIS from last time.' });
+      return;
+    }
+    await page.waitForTimeout(800).catch(() => {});
+  }
+  await report({
+    status: 'waiting_login',
+    message: 'Sign in to KSIS in the window that just opened. You will stay signed in for next time.',
+    log: 'KSIS needs you to sign in (first time, or KSIS ended the last session).',
+  });
   const started = Date.now();
   while (Date.now() - started < LOGIN_TIMEOUT_MS) {
     if (windowClosed) throw new Stopped('The KSIS window was closed before signing in.');
     const ok = await page.getByText('Enter ReportB', { exact: true }).isVisible().catch(() => false);
     if (ok) {
       firewall.armed = true;
+      await rememberSignIn(page.context());
       return;
     }
     if (await report({})) throw new Stopped('Stopped before signing in.');
@@ -274,7 +341,7 @@ async function showDate(page: Page, date: string): Promise<RawCard | null> {
     return `${String(x.getUTCMonth() + 1).padStart(2, '0')}/${String(x.getUTCDate()).padStart(2, '0')}/${x.getUTCFullYear()}`;
   };
   try {
-    await page.locator('[title="Enter Date Range"]:visible').first().click();
+    await toolbarButton(page, 'Enter Date Range').click({ timeout: 10_000 });
     const start = page.locator('#startDate');
     await start.waitFor({ state: 'visible', timeout: 5000 });
     for (const [sel, value] of [['#startDate', at(-30)], ['#endDate', at(25)]] as const) {
@@ -293,6 +360,15 @@ async function showDate(page: Page, date: string): Promise<RawCard | null> {
     // Fall through: the row goes to the instructor as "date not on the card".
   }
   return null;
+}
+
+/**
+ * A KSIS toolbar button by its label. KSIS's tooltip library moves a button's title into
+ * data-original-title once the page is up, so match either, and only the visible one
+ * (a hidden copy of the toolbar keeps the plain title).
+ */
+function toolbarButton(page: Page, label: 'Save' | 'Clear' | 'Enter Date Range') {
+  return page.locator(`[data-original-title="${label}"]:visible, [title="${label}"]:visible`).first();
 }
 
 const BUTTON_TEXT: Record<string, string> = { '***': '***', '100': '100%', '90': '90%', '80': '80%', '70': '70%', '69': '69%', '0': '0' };
@@ -318,40 +394,94 @@ async function scoreButton(page: Page, text: string) {
   return page.locator(`[data-ksis-bot="${id}"]`);
 }
 
+/**
+ * Selects a cell the way a person does: scroll it into view and click it. KSIS tracks
+ * the selected cell itself, from real clicks; selecting through the grid's API alone
+ * leaves KSIS writing the next score into whatever cell it last saw selected.
+ */
 async function selectCell(page: Page, row: number, col: number) {
-  await page.evaluate(
+  const at = await page.evaluate(
     ({ row, col }) => {
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      (window as any).GC.Spread.Sheets.findControl(document.getElementById('scList')).getActiveSheet().setActiveCell(row, col);
+      const GC = (window as any).GC;
+      const host = document.getElementById('scList')!;
+      const sh = GC.Spread.Sheets.findControl(host).getActiveSheet();
+      sh.showCell(row, col, GC.Spread.Sheets.VerticalPosition.center, GC.Spread.Sheets.HorizontalPosition.center);
+      const r = sh.getCellRect(row, col);
+      const b = host.getBoundingClientRect();
+      return r && r.width > 0 ? { x: b.left + r.x + r.width / 2, y: b.top + r.y + r.height / 2 } : null;
+    },
+    { row, col },
+  );
+  if (!at) throw new Halt(`Could not find the score cell (row ${row + 1}, column ${col}) on screen`);
+  await page.mouse.click(at.x, at.y);
+  await page.waitForTimeout(150);
+  const active = await page.evaluate(() => {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const sh = (window as any).GC.Spread.Sheets.findControl(document.getElementById('scList')).getActiveSheet();
+    return { row: sh.getActiveRowIndex(), col: sh.getActiveColumnIndex() };
+  });
+  if (active.row !== row || active.col !== col) throw new Halt(`Clicked the score cell but KSIS selected row ${active.row + 1}, column ${active.col}`);
+}
+
+async function cellValue(page: Page, row: number, col: number): Promise<string> {
+  return page.evaluate(
+    ({ row, col }) => {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const v = (window as any).GC.Spread.Sheets.findControl(document.getElementById('scList')).getActiveSheet().getValue(row, col);
+      return v == null ? '' : String(v).trim();
     },
     { row, col },
   );
 }
 
-/** Every data cell that differs between two reads of the same card. */
+/**
+ * Every data cell that differs between two reads of the same card, matched by DATE.
+ * KSIS can show a different window of days after a save, so row positions are not
+ * stable; dates are. Only days present in both reads are compared, and only the data
+ * columns (KSIS's own ids and flags in the first columns are rewritten on save).
+ */
+const FIRST_DATA_COL = COL.ch;
+function rowsByDate(card: RawCard): Map<string, unknown[]> {
+  const m = new Map<string, unknown[]>();
+  for (const v of card.values) {
+    const d = String(v[COL.date] ?? '').trim();
+    if (d) m.set(d, v);
+  }
+  return m;
+}
+function isoOf(mdY: string): string {
+  const m = /^(\d{1,2})\/(\d{1,2})\/(\d{4})$/.exec(mdY);
+  return m ? `${m[3]}-${m[1]!.padStart(2, '0')}-${m[2]!.padStart(2, '0')}` : mdY;
+}
 function diffCards(a: RawCard, b: RawCard) {
-  const out: { row: number; col: number; before: unknown; after: unknown }[] = [];
-  for (let r = 0; r < Math.max(a.values.length, b.values.length); r++) {
-    for (let c = 0; c < FIRST_META_COL; c++) {
-      const x = a.values[r]?.[c] ?? null;
-      const y = b.values[r]?.[c] ?? null;
-      if (String(x ?? '').trim() !== String(y ?? '').trim()) out.push({ row: r, col: c, before: x, after: y });
+  const out: { date: string; col: number; before: unknown; after: unknown }[] = [];
+  const A = rowsByDate(a);
+  const B = rowsByDate(b);
+  for (const [d, ra] of A) {
+    const rb = B.get(d);
+    if (!rb) continue;
+    for (let c = FIRST_DATA_COL; c < FIRST_META_COL; c++) {
+      const x = ra[c] ?? null;
+      const y = rb[c] ?? null;
+      if (String(x ?? '').trim() !== String(y ?? '').trim()) out.push({ date: isoOf(d), col: c, before: x, after: y });
     }
   }
   return out;
 }
 
-/** Null when the only differences are exactly `expected` (sheet column -> value, '' = empty) on `row`. */
-function onlyThese(before: RawCard, after: RawCard, row: number, expected: Map<number, string>): string | null {
+/** Null when the only differences are exactly `expected` (sheet column -> value, '' = empty) on the day `date`. */
+function onlyThese(before: RawCard, after: RawCard, date: string, expected: Map<number, string>): string | null {
+  if (![...rowsByDate(after).keys()].some((d) => isoOf(d) === date)) return `the card no longer shows ${date}, so the change could not be checked`;
   const seen = new Set<number>();
   for (const d of diffCards(before, after)) {
     const want = expected.get(d.col);
-    if (d.row !== row || want === undefined) return `something other than a grade changed (row ${d.row + 1}, column ${d.col}: "${d.before ?? ''}" → "${d.after ?? ''}")`;
+    if (d.date !== date || want === undefined) return `something other than a grade changed (${d.date}, column ${d.col}: "${d.before ?? ''}" → "${d.after ?? ''}")`;
     const got = normaliseScore(d.after as string) ?? '';
-    if (got !== want) return `column ${d.col} is "${d.after ?? ''}" but should be "${want}"`;
+    if (got !== want) return `column ${d.col} on ${d.date} is "${d.after ?? ''}" but should be "${want}"`;
     seen.add(d.col);
   }
-  for (const col of expected.keys()) if (!seen.has(col)) return `the change to column ${col} did not appear`;
+  for (const col of expected.keys()) if (!seen.has(col)) return `the change to column ${col} on ${date} did not appear`;
   return null;
 }
 
@@ -371,7 +501,8 @@ async function save(page: Page) {
   firewall.allowWrites = 1;
   setDialogPolicy(page, 'accept');
   try {
-    await page.locator('[title="Save"]').first().click();
+    // KSIS keeps a hidden copy of the toolbar; only the visible Save is the real one.
+    await toolbarButton(page, 'Save').click({ timeout: 10_000 });
     await page.waitForLoadState('networkidle').catch(() => {});
     await page.waitForTimeout(1500);
   } finally {
@@ -397,7 +528,7 @@ async function confirmFromShortlist(
   for (const entry of item.shortlist ?? []) {
     const who = { studentGuid: entry.studentGuid, classId: entry.classId, studentName: entry.studentName, subject: item.subject };
     let card = toCard(await openCard(page, who));
-    const input = { ...item.input, levelSheets: entry.levelSheets, strict: true, trustSheetNumber: entry.trustSheetNumber, usedRows: item.usedRows[`${entry.studentGuid}:${entry.classId}`] };
+    const input = { ...item.input, levelSheets: entry.levelSheets, strict: true, trustSheetNumber: entry.trustSheetNumber, usedDates: item.usedDates[`${entry.studentGuid}:${entry.classId}`] };
     let plan = planEntry(card, input);
     if (plan.kind === 'review' && plan.offCard) {
       const wider = await showDate(page, item.input.classDate);
@@ -429,7 +560,10 @@ async function confirmFromShortlist(
   const list = item.shortlist ?? [];
   // Nothing on any card matches. A certain student whose level is not planned has done a
   // practice packet; a name that only resembles students is someone not in KSIS.
-  const resolution = !allNoMatch ? undefined : list.every((e) => e.trustSheetNumber) ? 'practice' : list.every((e) => !e.trustSheetNumber) ? 'not_in_ksis' : undefined;
+  // A name that closely matches a KSIS student is that student with a misread packet, not
+  // someone outside KSIS: it goes to the instructor instead.
+  const looseNamesOnly = list.every((e) => !e.trustSheetNumber && (e.nameScore ?? 0) < 0.8);
+  const resolution = !allNoMatch ? undefined : list.every((e) => e.trustSheetNumber) ? 'practice' : looseNamesOnly ? 'not_in_ksis' : undefined;
   return { reason: list.length === 1 ? (reasons[0] ?? 'KSIS did not confirm the student') : `KSIS did not confirm any of ${item.studentName}: ${reasons.join('; ')}`, resolution };
 }
 
@@ -449,7 +583,7 @@ async function handleRow(page: Page, original: QueueItem): Promise<'written' | '
     confirmed = { studentGuid: r.confirmed.studentGuid, classId: r.confirmed.classId, studentName: r.confirmed.studentName };
   }
   const who = `${item.studentName} (${item.subject === 'M' ? 'Math' : 'Reading'})`;
-  item = { ...item, input: { ...item.input, usedRows: item.usedRows[`${item.studentGuid}:${item.classId}`] } };
+  item = { ...item, input: { ...item.input, usedDates: item.usedDates[`${item.studentGuid}:${item.classId}`] } };
   let before = await openCard(page, item);
   let plan: EntryPlan = planEntry(toCard(before), item.input);
   let widened = false;
@@ -462,9 +596,10 @@ async function handleRow(page: Page, original: QueueItem): Promise<'written' | '
     }
   }
   // Reading the card again must show the same window, or the comparison means nothing.
-  const reopen = async () => {
+  const reopen = async (date: string) => {
     const raw = await openCard(page, item);
-    return widened ? ((await showDate(page, item.input.classDate)) ?? raw) : raw;
+    if (!widened && toCard(raw).some((r) => r.date === date)) return raw;
+    return (await showDate(page, date)) ?? raw;
   };
 
   if (plan.kind === 'review') {
@@ -488,19 +623,26 @@ async function handleRow(page: Page, original: QueueItem): Promise<'written' | '
   for (const cell of plan.cells) {
     await selectCell(page, plan.row, scoreCol(cell.col));
     await (await scoreButton(page, BUTTON_TEXT[cell.value]!)).click();
+    await page.waitForTimeout(150);
+    // Each grade must land in its own box before the next is typed.
+    const got = normaliseScore(await cellValue(page, plan.row, scoreCol(cell.col)));
+    if (got !== cell.value) {
+      await leaveWithoutSaving(page);
+      throw new Halt(`${who}: not saved — sheet column ${cell.col} shows "${got ?? ''}" after pressing ${BUTTON_TEXT[cell.value]}`);
+    }
   }
   const expected = new Map(plan.cells.map((c) => [scoreCol(c.col), c.value as string]));
   const typed = await readRawCard(page);
-  const problem = onlyThese(before, typed, plan.row, expected);
+  const problem = onlyThese(before, typed, plan.date, expected);
   if (problem) {
     await leaveWithoutSaving(page);
     throw new Halt(`${who}: not saved — ${problem}`);
   }
 
   await save(page);
-  const after = await reopen();
+  const after = await reopen(plan.date);
   backupFile('after', item, after);
-  const saved = onlyThese(before, after, plan.row, expected);
+  const saved = onlyThese(before, after, plan.date, expected);
   const change = {
     cardRow: plan.row,
     cardDate: plan.date,
@@ -519,10 +661,12 @@ async function handleRow(page: Page, original: QueueItem): Promise<'written' | '
 /** Takes the bot's own grades back out: Clear on exactly those cells, then the same checks. */
 async function handleUndo(page: Page, u: UndoItem) {
   const who = `${u.studentName} (${u.subject === 'M' ? 'Math' : 'Reading'})`;
-  const before = await openCard(page, u);
-  const card = toCard(before).find((r) => r.row === u.cardRow);
-  if (!card || card.date !== u.cardDate) {
-    await api('/api/ksis/undo-result', { centreId: CENTRE, changeId: u.changeId, ok: false, note: 'The score card no longer has that row' });
+  // Find the day by its date: the card's window of days can move between sessions.
+  let before = await openCard(page, u);
+  if (!toCard(before).some((r) => r.date === u.cardDate)) before = (await showDate(page, u.cardDate)) ?? before;
+  const card = toCard(before).find((r) => r.date === u.cardDate);
+  if (!card) {
+    await api('/api/ksis/undo-result', { centreId: CENTRE, changeId: u.changeId, ok: false, note: `The score card does not show ${u.cardDate}` });
     return;
   }
   for (const c of u.cells) {
@@ -538,11 +682,11 @@ async function handleUndo(page: Page, u: UndoItem) {
     }
   }
   backupFile('before-undo', u, before);
-  const clear = page.locator('[title="Clear"]').first();
+  const clear = toolbarButton(page, 'Clear');
   setDialogPolicy(page, 'accept');
   try {
     for (const c of u.cells) {
-      await selectCell(page, u.cardRow, scoreCol(c.col));
+      await selectCell(page, card.row, scoreCol(c.col));
       await clear.click();
       await page.waitForTimeout(300);
     }
@@ -550,7 +694,7 @@ async function handleUndo(page: Page, u: UndoItem) {
     setDialogPolicy(page, 'refuse');
   }
   const expected = new Map(u.cells.map((c) => [scoreCol(c.col), c.before ?? '']));
-  const problem = onlyThese(before, await readRawCard(page), u.cardRow, expected);
+  const problem = onlyThese(before, await readRawCard(page), u.cardDate, expected);
   if (problem) {
     await leaveWithoutSaving(page);
     await api('/api/ksis/undo-result', { centreId: CENTRE, changeId: u.changeId, ok: false, note: `Not saved: KSIS's Clear did more than remove these grades (${problem}). Remove them by hand.` });
@@ -558,9 +702,10 @@ async function handleUndo(page: Page, u: UndoItem) {
     return;
   }
   await save(page);
-  const after = await openCard(page, u);
+  let after = await openCard(page, u);
+  if (!toCard(after).some((r) => r.date === u.cardDate)) after = (await showDate(page, u.cardDate)) ?? after;
   backupFile('after-undo', u, after);
-  const saved = onlyThese(before, after, u.cardRow, expected);
+  const saved = onlyThese(before, after, u.cardDate, expected);
   if (saved) {
     await api('/api/ksis/undo-result', { centreId: CENTRE, changeId: u.changeId, ok: false, note: `After saving, ${saved}` });
     throw new Halt(`${who}: undo — after saving, ${saved}`);
@@ -584,6 +729,7 @@ async function session() {
       message: mode === 'enter' ? 'Entering grades into KSIS.' : 'Checking against KSIS. Nothing in KSIS will be changed.',
       log: `Signed in. Mode: ${mode === 'enter' ? 'enter grades' : 'check only — nothing in KSIS is changed'}.`,
     });
+    await checkKsisCentre(page);
     await refreshRoster(page);
 
     let lastWork = Date.now();
@@ -639,6 +785,7 @@ async function session() {
     }
     if (firewall.blocked.length) await report({ log: `Blocked ${firewall.blocked.length} KSIS write attempt(s).` }).catch(() => {});
   } finally {
+    await rememberSignIn(browser);
     await browser.close().catch(() => {});
   }
 }

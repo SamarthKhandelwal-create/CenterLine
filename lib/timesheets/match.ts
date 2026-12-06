@@ -83,7 +83,7 @@ function ratio(a: string, b: string): number {
   if (a === b) return 1;
   const d = levenshtein(a, b);
   const r = 1 - d / Math.max(a.length, b.length);
-  // A written short form of a longer name ("Abdu" for "Abdullah").
+  // A written short form of a longer name ("Alex" for "Alexander").
   if (a.length >= 3 && b.startsWith(a)) return Math.max(r, 0.82);
   return r;
 }

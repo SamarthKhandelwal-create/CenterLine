@@ -1,7 +1,7 @@
 import Link from 'next/link';
 import { desc, eq, sql } from 'drizzle-orm';
 import { db } from '@/db';
-import { ksisAlias, ksisStudent, timesheetRow, timesheetUnmatched, timesheetUpload } from '@/db/schema';
+import { ksisStudent, timesheetRow, timesheetUnmatched, timesheetUpload } from '@/db/schema';
 import { requireInstructor } from '@/lib/auth/current-user';
 import { formatLocalDate } from '@/lib/time/centre-time';
 import { Badge } from '@/components/ui/badge';
@@ -9,7 +9,6 @@ import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { UploadForm } from './upload-form';
 import { KsisPanel } from './ksis-panel';
-import { ForgetButton } from './forget-button';
 
 export const dynamic = 'force-dynamic';
 
@@ -30,9 +29,6 @@ export default async function TimesheetsPage() {
       status: timesheetUpload.status,
       error: timesheetUpload.error,
       pageCount: timesheetUpload.pageCount,
-      inputTokens: timesheetUpload.inputTokens,
-      outputTokens: timesheetUpload.outputTokens,
-      model: timesheetUpload.model,
       createdAt: timesheetUpload.createdAt,
     })
     .from(timesheetUpload)
@@ -52,7 +48,6 @@ export default async function TimesheetsPage() {
     .select({ n: sql<number>`count(*)::int`, syncedAt: sql<string | null>`max(${ksisStudent.syncedAt})` })
     .from(ksisStudent)
     .where(eq(ksisStudent.centreId, centre.id));
-  const aliases = await db.select().from(ksisAlias).where(eq(ksisAlias.centreId, centre.id)).orderBy(ksisAlias.written);
   const [unmatched] = await db
     .select({ n: sql<number>`count(*)::int` })
     .from(timesheetUnmatched)
@@ -107,13 +102,12 @@ export default async function TimesheetsPage() {
                 <TableHead>Class date</TableHead>
                 <TableHead>File</TableHead>
                 <TableHead>Rows</TableHead>
-                <TableHead>Reading cost</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
               {uploads.length === 0 && (
                 <TableRow>
-                  <TableCell colSpan={4} className="text-muted-foreground">
+                  <TableCell colSpan={3} className="text-muted-foreground">
                     Nothing uploaded yet.
                   </TableCell>
                 </TableRow>
@@ -139,9 +133,6 @@ export default async function TimesheetsPage() {
                       {c.unmatched ? <Badge variant="red">{c.unmatched} not in KSIS</Badge> : null}
                       {c.ignored ? <Badge variant="secondary">{c.ignored} ignored</Badge> : null}
                     </TableCell>
-                    <TableCell className="text-sm text-muted-foreground">
-                      {costLabel(u.model, u.inputTokens, u.outputTokens)}
-                    </TableCell>
                   </TableRow>
                 );
               })}
@@ -152,47 +143,6 @@ export default async function TimesheetsPage() {
 
       <KsisPanel />
 
-      <Card>
-        <CardHeader>
-          <CardTitle className="text-base">Remembered spellings ({aliases.length})</CardTitle>
-          <p className="text-sm text-muted-foreground">
-            When you pick the right student for a misspelled name, CenterLine remembers it and matches that spelling
-            by itself next time. Remove one if it was a mistake.
-          </p>
-        </CardHeader>
-        <CardContent>
-          {aliases.length === 0 ? (
-            <p className="text-sm text-muted-foreground">None yet.</p>
-          ) : (
-            <ul className="divide-y text-sm">
-              {aliases.map((a) => (
-                <li key={a.written} className="flex items-center justify-between gap-3 py-1.5">
-                  <span>
-                    <span className="font-mono">{a.written}</span> → {a.studentName}{' '}
-                    <span className="text-xs text-muted-foreground">({a.createdBy})</span>
-                  </span>
-                  <ForgetButton written={a.written} />
-                </li>
-              ))}
-            </ul>
-          )}
-        </CardContent>
-      </Card>
     </div>
   );
-}
-
-/** Indicative only, from published per-token prices. */
-function costLabel(model: string, input: number, output: number): string {
-  const price: Record<string, [number, number]> = {
-    'claude-opus-5-5': [4, 20],
-    'claude-sonnet-5-5': [2, 10],
-    'claude-haiku-5-5': [0.1, 0.5],
-  };
-  if (!input && !output) return '—';
-  // "primary + check" when two readings were made; the cost shown is the primary's rate on all tokens.
-  const p = price[model.split(' + ')[0] ?? model];
-  if (!p) return `${input + output} tokens`;
-  const usd = (input * p[0] + output * p[1]) / 1_000_000;
-  return `$${usd.toFixed(usd < 0.1 ? 3 : 2)} · ${model.replace('claude-', '')}`;
 }

@@ -40,7 +40,7 @@ export async function POST(request: Request) {
     }
     if (body.action === 'start' && (body.mode === 'check' || body.mode === 'enter')) {
       const origin = process.env.APP_URL || new URL(request.url).origin;
-      const job = await startSession(centre.id, user.name, body.mode, origin);
+      const job = await startSession(centre.id, centre.name, user.name, body.mode, origin);
       return NextResponse.json({ ok: true, id: job.id });
     }
     return NextResponse.json({ error: 'Unknown action' }, { status: 400 });
