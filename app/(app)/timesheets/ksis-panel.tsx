@@ -21,6 +21,7 @@ type Status = {
 };
 
 const LABEL: Record<string, string> = {
+  requested: 'Waiting for the centre computer',
   starting: 'Opening the KSIS window…',
   waiting_login: 'Waiting for you to sign in to KSIS',
   working: 'Working',

@@ -160,6 +160,47 @@ export default async function TimesheetsHelpPage() {
           Each KSIS session also re-reads the KSIS student list first, so a student you enroll later is matched
           automatically.
         </p>
+        <p>The Not in KSIS page also holds three lists you can edit at any time:</p>
+        <ul className="list-disc space-y-1 pl-5">
+          <li>
+            <strong>Students who are not in KSIS</strong> — their rows are never entered.
+          </li>
+          <li>
+            <strong>Students in the other centre&apos;s KSIS</strong> — a student enrolled at the other centre who
+            sometimes works here. Their rows move to the other centre&apos;s time sheets and are entered into its KSIS.
+          </li>
+          <li>
+            <strong>Nicknames</strong> — <code>Liam = William</code> means a sheet that says Liam is the KSIS student
+            William.
+          </li>
+        </ul>
+      </Section>
+
+      <Section id="helper" title="5b. Running KSIS from another computer (Mac or Windows)">
+        <p>
+          On the CenterLine website, scans are read on the website itself. The KSIS window needs a real computer, so a
+          small <strong>KSIS helper</strong> runs on the centre computer: whenever the website asks for grades to be
+          entered, the helper opens KSIS there and enters them. Install it once:
+        </p>
+        <ol className="list-decimal space-y-1 pl-5">
+          <li>
+            Install <strong>Node.js (LTS)</strong> from nodejs.org.
+          </li>
+          <li>Download CenterLine (Code → Download ZIP on GitHub) and unzip it somewhere permanent, such as Documents.</li>
+          <li>
+            <strong>Windows:</strong> open the folder, then <code>scripts\helper</code>, and double-click{' '}
+            <code>install-windows.cmd</code>. <strong>Mac:</strong> run <code>bash scripts/helper/install-mac.sh</code>.
+          </li>
+          <li>
+            When it asks, paste the CenterLine address and the <strong>KSIS helper secret</strong> (the{' '}
+            <code>KSIS_BOT_SECRET</code> setting of the website).
+          </li>
+          <li>The first time KSIS opens, sign in there once. From then on the helper starts whenever the computer does.</li>
+        </ol>
+        <p>
+          The computer has to be on and awake for grades to go in. If nobody picks a session up, the KSIS box says so
+          after about a minute.
+        </p>
       </Section>
 
       <Section id="writing" title="6. How the sheets should be written">
@@ -229,7 +270,7 @@ export default async function TimesheetsHelpPage() {
       <Section id="trouble" title="9. Troubleshooting">
         <Table
           rows={[
-            ['The KSIS window did not open', 'CenterLine must be running on this computer. Press Stop, then try again.'],
+            ['The KSIS window did not open', 'The centre computer must be on, awake and running the KSIS helper (section 5b). Then press Enter into KSIS again.'],
             ['“Stopped for safety”', 'Read the message in the KSIS box. Look at that student’s Score Card in KSIS. Nothing after that student was touched. Start a new session when ready.'],
             ['“The KSIS window stopped responding”', 'The window was closed or the computer went to sleep. Start a new session; nothing is lost.'],
             ['Everything says “check the reporting month”', 'KSIS is set to a different month from the sheets. Change the reporting month in KSIS.'],

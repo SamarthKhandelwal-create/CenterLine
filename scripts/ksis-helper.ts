@@ -1,0 +1,102 @@
+/**
+ * The KSIS helper: runs on the centre computer (Mac or Windows) and opens the KSIS
+ * window whenever CenterLine — the hosted site — asks for a session. Nothing else on
+ * this computer is needed: CenterLine reads the scans; the helper only drives KSIS.
+ *
+ *   node node_modules/tsx/dist/cli.mjs scripts/ksis-helper.ts
+ *
+ * Needs, in .env.local next to package.json:
+ *   APP_URL=https://<the CenterLine address>
+ *   KSIS_BOT_SECRET=<the same secret as on the hosted site>
+ *
+ * The install scripts in scripts/helper/ start it at log-in, hidden, so nobody has to
+ * open a terminal. One helper per computer; it runs one KSIS session at a time.
+ */
+import '../db/load-env';
+import { spawn } from 'node:child_process';
+import { existsSync, mkdirSync, openSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
+import { hostname } from 'node:os';
+import { join } from 'node:path';
+
+const APP = (process.env.APP_URL || '').replace(/\/$/, '');
+const SECRET = process.env.KSIS_BOT_SECRET ?? '';
+const NAME = (process.env.KSIS_HELPER_NAME || hostname()).slice(0, 80);
+const POLL_MS = 5000;
+const root = process.cwd();
+const logDir = join(root, '.ksis-backups', 'logs');
+const lock = join(root, '.ksis-helper.lock');
+
+function log(line: string) {
+  console.log(`${new Date().toISOString()}  ${line}`);
+}
+
+function alreadyRunning(): boolean {
+  if (!existsSync(lock)) return false;
+  const pid = Number(readFileSync(lock, 'utf8'));
+  try {
+    process.kill(pid, 0);
+    return pid !== process.pid;
+  } catch {
+    return false;
+  }
+}
+
+async function claim(): Promise<{ id: string; centreId: string; centreName: string; mode: string } | null> {
+  const res = await fetch(`${APP}/api/ksis/claim`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${SECRET}` },
+    body: JSON.stringify({ helper: NAME }),
+  });
+  if (res.status === 401) throw new Error('CenterLine refused the KSIS_BOT_SECRET in .env.local — it must match the one on the site.');
+  if (!res.ok) throw new Error(`CenterLine answered ${res.status}`);
+  return ((await res.json()) as { job: { id: string; centreId: string; centreName: string; mode: string } | null }).job;
+}
+
+function runBot(job: { id: string; centreId: string; centreName: string }): Promise<number> {
+  mkdirSync(logDir, { recursive: true });
+  const out = openSync(join(logDir, `${job.id}.log`), 'a');
+  const child = spawn(process.execPath, [join(root, 'node_modules', 'tsx', 'dist', 'cli.mjs'), join(root, 'scripts', 'ksis-bot.ts'), job.id], {
+    cwd: root,
+    stdio: ['ignore', out, out],
+    env: { ...process.env, APP_URL: APP, KSIS_CENTRE_ID: job.centreId, KSIS_CENTRE_NAME: job.centreName, KSIS_JOB_ID: job.id },
+  });
+  return new Promise((resolve) => child.on('exit', (code) => resolve(code ?? 0)));
+}
+
+async function main() {
+  if (!APP || !SECRET) {
+    log('Set APP_URL and KSIS_BOT_SECRET in .env.local, then start the helper again.');
+    process.exit(1);
+  }
+  if (alreadyRunning()) {
+    log('The KSIS helper is already running on this computer.');
+    process.exit(0);
+  }
+  writeFileSync(lock, String(process.pid));
+  const cleanup = () => rmSync(lock, { force: true });
+  process.on('exit', cleanup);
+  process.on('SIGINT', () => process.exit(0));
+  process.on('SIGTERM', () => process.exit(0));
+  log(`KSIS helper "${NAME}" watching ${APP}`);
+
+  let lastError = '';
+  for (;;) {
+    try {
+      const job = await claim();
+      lastError = '';
+      if (job) {
+        log(`Opening KSIS for ${job.centreName} (session ${job.id})`);
+        const code = await runBot(job);
+        log(`KSIS session ${job.id} ended (exit ${code})`);
+        continue;
+      }
+    } catch (err) {
+      const msg = (err as Error).message;
+      if (msg !== lastError) log(`Cannot reach CenterLine: ${msg}`);
+      lastError = msg;
+    }
+    await new Promise((r) => setTimeout(r, POLL_MS));
+  }
+}
+
+void main();

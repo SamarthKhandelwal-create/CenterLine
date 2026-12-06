@@ -139,6 +139,10 @@ checkout runs; production refuses to start without real ones.
 | `CREDENTIAL_HMAC_SECRET` | prod | dev fallback | ≥32 chars. **Rotating invalidates every printed card** |
 | `KIOSK_SECRET` | prod | dev fallback | ≥32 chars. Rotating un-enrols every tablet |
 | `CRON_SECRET` | prod | `dev-cron-secret` | Vercel sends it as `Authorization: Bearer` |
+| `ANTHROPIC_API_KEY` | for time sheets | — | Reads the scanned time sheets |
+| `KSIS_BOT_SECRET` | for time sheets | — | Shared with the KSIS helper on the centre computer; it calls `/api/ksis/*` with it |
+| `KSIS_RUNNER` | no | spawn locally | `helper`: sessions wait for the KSIS helper instead of opening a window on the server. Implied on Vercel |
+| `TIMESHEET_MODEL` / `TIMESHEET_CHECK_MODEL` / `TIMESHEET_ASSIST_MODEL` | no | Opus 5.5 / Sonnet 5.5 / Sonnet 5.5 | Models for reading, the second reading, and instructor notes |
 | `SMS_PROVIDER` | no | `console` | `console` or `twilio` |
 | `TWILIO_ACCOUNT_SID` | if twilio | — | |
 | `TWILIO_AUTH_TOKEN` | if twilio | — | Also validates webhook signatures |
@@ -201,6 +205,12 @@ URL-encode the address in the URL (`@` becomes `%40`) and strip the spaces Googl
 in the app password. Gmail's limit is roughly 500 recipients a day.
 
 ## Deploying to Vercel + Neon
+
+Time sheets on the hosted site: set `ANTHROPIC_API_KEY` and `KSIS_BOT_SECRET`, apply the
+migrations, then install the KSIS helper on the centre computer (Mac or Windows) with
+`scripts/helper/install-mac.sh` or `scripts/helper/install-windows.cmd`, giving it the site
+address and the same `KSIS_BOT_SECRET`. The site reads scans; the helper opens KSIS.
+
 
 1. Create a Neon project and copy the pooled connection string.
 2. Import the repo into Vercel.

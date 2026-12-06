@@ -25,3 +25,4 @@ next-env.d.ts
 .ksis-backups
 .ksis-stop
 .timesheet-uploads
+.ksis-helper.lock

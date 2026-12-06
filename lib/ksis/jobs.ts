@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, openSync } from 'node:fs';
 import { join } from 'node:path';
 import { and, desc, eq, inArray, sql } from 'drizzle-orm';
 import { db } from '@/db';
-import { ksisJob } from '@/db/schema';
+import { centre, ksisJob } from '@/db/schema';
 import type { KsisJob } from '@/db/schema';
 
 /**
@@ -15,7 +15,17 @@ import type { KsisJob } from '@/db/schema';
  * reviewing until the window is closed, Stop is pressed, or it has been idle a while.
  */
 
-const LIVE = ['starting', 'waiting_login', 'working', 'watching'];
+const LIVE = ['requested', 'starting', 'waiting_login', 'working', 'watching'];
+
+/**
+ * Where the KSIS window runs. On this computer's own server the bot is started
+ * directly. On the hosted site (Vercel) there is no screen to open a browser on, so a
+ * session is only requested, and the KSIS helper on the centre computer (Mac or
+ * Windows, scripts/ksis-helper.ts) claims it and opens the window there.
+ */
+export function usesHelper(): boolean {
+  return !!process.env.VERCEL || process.env.KSIS_RUNNER === 'helper';
+}
 /** A session that has not reported for this long has died (window killed, Mac slept). */
 const HEARTBEAT_MS = 90_000;
 const MAX_LOG = 200;
@@ -27,9 +37,13 @@ export function isLive(job: Pick<KsisJob, 'status' | 'heartbeatAt'>): boolean {
 export async function currentJob(centreId: string): Promise<KsisJob | null> {
   const [job] = await db.select().from(ksisJob).where(eq(ksisJob.centreId, centreId)).orderBy(desc(ksisJob.createdAt)).limit(1);
   if (job && LIVE.includes(job.status) && !isLive(job)) {
+    const message =
+      job.status === 'requested'
+        ? 'No computer picked this up. Turn on the centre computer with the KSIS helper (and make sure it is awake), then press Enter into KSIS.'
+        : 'The KSIS window stopped responding (closed, or the computer slept).';
     const [dead] = await db
       .update(ksisJob)
-      .set({ status: 'failed', message: 'The KSIS window stopped responding (closed, or the computer slept).', endedAt: new Date() })
+      .set({ status: 'failed', message, endedAt: new Date() })
       .where(eq(ksisJob.id, job.id))
       .returning();
     return dead ?? job;
@@ -47,6 +61,15 @@ export async function startSession(centreId: string, centreName: string, started
     throw new Error('A KSIS session for the other centre is open. Stop it there first.');
   }
   if (!process.env.KSIS_BOT_SECRET) throw new Error('KSIS_BOT_SECRET is not set in .env.local.');
+
+  if (usesHelper()) {
+    const [requested] = await db
+      .insert(ksisJob)
+      .values({ centreId, mode, startedBy, status: 'requested', message: 'Waiting for the KSIS helper on the centre computer…', log: [`Requested by ${startedBy}`] })
+      .returning();
+    if (!requested) throw new Error('Could not start a KSIS session');
+    return requested;
+  }
 
   const [job] = await db.insert(ksisJob).values({ centreId, mode, startedBy, log: [`Started by ${startedBy}`] }).returning();
   if (!job) throw new Error('Could not start a KSIS session');
@@ -74,6 +97,29 @@ export async function requestStop(centreId: string): Promise<void> {
     .update(ksisJob)
     .set({ stopRequested: true })
     .where(and(eq(ksisJob.centreId, centreId), inArray(ksisJob.status, LIVE)));
+}
+
+/**
+ * The helper asks for work: hands over the oldest requested session (any centre) and
+ * marks it started, so a second helper cannot take it too. Its heartbeat counts from now.
+ */
+export async function claimSession(helper: string): Promise<{ id: string; centreId: string; centreName: string; mode: string } | null> {
+  const waiting = await db.select().from(ksisJob).where(eq(ksisJob.status, 'requested')).orderBy(ksisJob.createdAt);
+  for (const job of waiting) {
+    if (!isLive(job)) {
+      await currentJob(job.centreId);
+      continue;
+    }
+    const [claimed] = await db
+      .update(ksisJob)
+      .set({ status: 'starting', message: `Opening KSIS on ${helper}…`, heartbeatAt: sql`now()`, log: [...(job.log as string[]), `Picked up by ${helper}`] })
+      .where(and(eq(ksisJob.id, job.id), eq(ksisJob.status, 'requested')))
+      .returning();
+    if (!claimed) continue;
+    const [c] = await db.select({ name: centre.name }).from(centre).where(eq(centre.id, claimed.centreId));
+    return { id: claimed.id, centreId: claimed.centreId, centreName: c?.name ?? '', mode: claimed.mode };
+  }
+  return null;
 }
 
 /** The bot's heartbeat: status and log lines in, "should I stop?" out. */
