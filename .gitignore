@@ -24,3 +24,4 @@ next-env.d.ts
 .ksis-profile
 .ksis-backups
 .ksis-stop
+.timesheet-uploads

@@ -1,4 +1,5 @@
 import 'server-only';
+import { readPdf } from './pdf-store';
 import { and, asc, desc, eq, inArray, max } from 'drizzle-orm';
 import { db } from '@/db';
 import {
@@ -179,7 +180,7 @@ export async function processUpload(uploadId: string): Promise<void> {
   const [upload] = await db.select().from(timesheetUpload).where(eq(timesheetUpload.id, uploadId));
   if (!upload) throw new Error('Upload not found');
 
-  const pages = await splitPdf(Buffer.from(upload.pdf, 'base64'));
+  const pages = await splitPdf(readPdf(upload.pdf));
   type Usage = { inputTokens: number; outputTokens: number };
   type PageResult = { ok: true; page: ExtractedPage; second: ExtractedPage | null; usage: Usage } | { ok: false; error: string };
   const results: PageResult[] = new Array(pages.length);

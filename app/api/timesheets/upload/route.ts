@@ -7,13 +7,15 @@ import { localDateString } from '@/lib/time/centre-time';
 import { timesheetModel } from '@/lib/timesheets/extract';
 import { parseWrittenDate, processUpload } from '@/lib/timesheets/service';
 import { autoEnter } from '@/lib/ksis/auto';
+import { savePdf } from '@/lib/timesheets/pdf-store';
+import { randomUUID } from 'node:crypto';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 /** Pages are read in parallel; a day's scan takes about as long as its slowest page. */
 export const maxDuration = 300;
 
-const MAX_BYTES = 25 * 1024 * 1024;
+const MAX_BYTES = 60 * 1024 * 1024;
 
 export async function POST(request: Request) {
   const { centre, user } = await requireInstructor();
@@ -25,7 +27,7 @@ export async function POST(request: Request) {
   if (!(file instanceof File) || file.size === 0) {
     return NextResponse.json({ error: 'Choose the scanned time sheet PDF.' }, { status: 400 });
   }
-  if (file.size > MAX_BYTES) return NextResponse.json({ error: 'That PDF is larger than 25 MB.' }, { status: 400 });
+  if (file.size > MAX_BYTES) return NextResponse.json({ error: 'That PDF is larger than 60 MB.' }, { status: 400 });
   const bytes = Buffer.from(await file.arrayBuffer());
   if (bytes.subarray(0, 5).toString() !== '%PDF-') {
     return NextResponse.json({ error: 'That file is not a PDF.' }, { status: 400 });
@@ -34,9 +36,10 @@ export async function POST(request: Request) {
   const givenDate = String(form?.get('classDate') ?? '');
   const classDate = /^\d{4}-\d{2}-\d{2}$/.test(givenDate) ? givenDate : localDateString(new Date(), centre.timezone);
 
+  const uploadId = randomUUID();
   const [upload] = await db
     .insert(timesheetUpload)
-    .values({ centreId: centre.id, uploadedBy: user.id, fileName: file.name, pdf: bytes.toString('base64'), classDate, model: timesheetModel() })
+    .values({ id: uploadId, centreId: centre.id, uploadedBy: user.id, fileName: file.name, pdf: savePdf(uploadId, bytes), classDate, model: timesheetModel() })
     .returning({ id: timesheetUpload.id });
   if (!upload) throw new Error('Upload was not saved');
 

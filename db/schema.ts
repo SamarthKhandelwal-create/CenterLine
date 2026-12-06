@@ -371,7 +371,7 @@ export const timesheetUpload = pgTable(
       .references(() => centre.id, { onDelete: 'cascade' }),
     uploadedBy: uuid('uploaded_by').references(() => user.id, { onDelete: 'set null' }),
     fileName: text('file_name').notNull(),
-    /** Base64. A day's scan is a few MB; kept with the rows it explains. */
+    /** "file:<name>" in .timesheet-uploads/ (see lib/timesheets/pdf-store.ts); older uploads hold base64 inline. */
     pdf: text('pdf').notNull(),
     pageCount: integer('page_count').notNull().default(0),
     /** YYYY-MM-DD. The day the sheets were filled in; every row is entered against it. */

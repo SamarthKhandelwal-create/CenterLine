@@ -446,11 +446,56 @@ async function showDate(page: Page, date: string): Promise<RawCard | null> {
     await toolbarButton(page, 'Enter Date Range').click({ timeout: 10_000 });
     const start = page.locator('#startDate');
     await start.waitFor({ state: 'visible', timeout: 5000 });
-    for (const [sel, value] of [['#startDate', at(-30)], ['#endDate', at(25)]] as const) {
-      const input = page.locator(sel);
-      await input.click({ clickCount: 3 });
-      await input.fill(value);
-      await input.press('Tab');
+    // Set both ends together through the date pickers themselves: typing one box at a
+    // time leaves an in-between range (new start, old end) that KSIS can reject as
+    // longer than 2 months, and then the card never shows the date.
+    const startText = at(-30);
+    const endText = at(25);
+    const set = await page
+      .evaluate(
+        ([s, e]) => {
+          const $ = (window as unknown as { jQuery?: (sel: string) => { data: (k: string) => unknown } }).jQuery;
+          type Picker = { value: (v?: Date) => Date | null; trigger: (ev: string) => void };
+          const pick = (sel: string) => ($ ? ($(sel).data('kendoDatePicker') as Picker | undefined) : undefined);
+          const sp = pick('#startDate');
+          const ep = pick('#endDate');
+          if (!sp || !ep) return false;
+          const toDate = (t: string) => {
+            const [m, d, y] = t.split('/').map(Number);
+            return new Date(y!, m! - 1, d!);
+          };
+          // Start first and let KSIS react (it moves the end to start + 2 months),
+          // then the end, so KSIS's adjustment does not overwrite it.
+          sp.value(toDate(s));
+          sp.trigger('change');
+          ep.value(toDate(e));
+          ep.trigger('change');
+          return true;
+        },
+        [startText, endText] as const,
+      )
+      .catch(() => false);
+    const values = async () => [await page.locator('#startDate').inputValue(), await page.locator('#endDate').inputValue()];
+    if (!set) {
+      // No date-picker API: type them, end first when moving later so no in-between range is too long.
+      const [curStart] = await values();
+      const later = new Date(startText) > new Date(curStart || startText);
+      const order: [string, string][] = later ? [['#endDate', endText], ['#startDate', startText]] : [['#startDate', startText], ['#endDate', endText]];
+      for (let pass = 0; pass < 2; pass++) {
+        for (const [sel, value] of order) {
+          const input = page.locator(sel);
+          await input.click({ clickCount: 3 });
+          await input.fill(value);
+          await input.press('Tab');
+        }
+      }
+    }
+    const [gotStart, gotEnd] = await values();
+    // KSIS keeps the range at most 2 months by moving the other end itself, so the boxes
+    // need not match exactly; what matters is that the row's date is inside the range.
+    const want = new Date(at(0)).getTime();
+    if (!(new Date(gotStart!).getTime() <= want && want <= new Date(gotEnd!).getTime())) {
+      console.log(`Date range did not take: wanted ${startText}–${endText}, the boxes show ${gotStart}–${gotEnd}`);
     }
     await page.locator('button:visible', { hasText: /^OK$/ }).last().click();
     for (let i = 0; i < 40; i++) {
@@ -665,7 +710,19 @@ async function confirmFromShortlist(
   // A name that closely matches a KSIS student is that student with a misread packet, not
   // someone outside KSIS: it goes to the instructor instead.
   const looseNamesOnly = list.every((e) => !e.trustSheetNumber && (e.nameScore ?? 0) < 0.8);
-  const resolution = !allNoMatch ? undefined : list.every((e) => e.trustSheetNumber) ? 'practice' : looseNamesOnly ? 'not_in_ksis' : undefined;
+  // Practice only when the packet is nowhere on the card. A packet KSIS has planned on
+  // some other date (too far from the sheet to be sure) is real work with a misread
+  // sheet or date: the instructor decides, it is never dropped quietly.
+  const plannedElsewhere = reasons.some((r) => /is planned for/.test(r));
+  const resolution = !allNoMatch
+    ? undefined
+    : list.every((e) => e.trustSheetNumber)
+      ? plannedElsewhere
+        ? undefined
+        : 'practice'
+      : looseNamesOnly
+        ? 'not_in_ksis'
+        : undefined;
   return { reason: list.length === 1 ? (reasons[0] ?? 'KSIS did not confirm the student') : `KSIS did not confirm any of ${item.studentName}: ${reasons.join('; ')}`, resolution };
 }
 
@@ -738,7 +795,17 @@ async function handleRow(page: Page, original: QueueItem): Promise<'written' | '
   // button marks a single box *** — which is what a correct sheet should show.
   for (const cell of plan.cells) {
     await selectCell(page, plan.row, scoreCol(cell.col));
-    await (await scoreButton(page, BUTTON_TEXT[cell.value]!)).click();
+    const button = await scoreButton(page, BUTTON_TEXT[cell.value]!);
+    // KSIS greys the score pad out while it is busy, and for good on a card it will not
+    // let anyone edit (vm.allowEdit). Wait a little; if it stays grey, hold this row
+    // and carry on with the others instead of stopping the whole session.
+    let enabled = false;
+    for (let i = 0; i < 20 && !enabled; i++) {
+      enabled = await button.isEnabled().catch(() => false);
+      if (!enabled) await page.waitForTimeout(500);
+    }
+    if (!enabled) return giveUp(`KSIS has the ${BUTTON_TEXT[cell.value]} button greyed out for this card (it is not letting this score card be edited)`);
+    await button.click();
     await page.waitForTimeout(250);
     steps.push(`box ${cell.col} ← ${BUTTON_TEXT[cell.value]}: ${await rowScores()}`);
     const got = normaliseScore(await cellValue(page, plan.row, scoreCol(cell.col)));

@@ -14,6 +14,11 @@ const nextConfig: NextConfig = {
     'nodemailer',
   ],
   typedRoutes: false,
+  experimental: {
+    // Middleware buffers request bodies and cuts them at 10 MB by default, which
+    // truncates a scanned time-sheet PDF; the upload route itself allows 60 MB.
+    middlewareClientMaxBodySize: '64mb',
+  },
 };
 
 export default nextConfig;
