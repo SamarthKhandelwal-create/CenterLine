@@ -743,9 +743,9 @@ async function confirmFromShortlist(
   const resolution = !allNoMatch
     ? undefined
     : list.every((e) => e.trustSheetNumber)
-      ? plannedElsewhere
-        ? undefined
-        : 'practice'
+      ? // Never skipped as practice on the bot's own judgement: a misread level letter
+        // looks the same (B 101 read as A 101). The instructor decides; Ignore is one click.
+        undefined
       : looseNamesOnly && !plannedElsewhere && !sameLevelPlanned
         ? 'not_in_ksis'
         : undefined;

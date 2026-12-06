@@ -3,6 +3,7 @@ import { readPdf } from './pdf-store';
 import { and, asc, desc, eq, inArray, max } from 'drizzle-orm';
 import { db } from '@/db';
 import {
+  centre as centreT,
   ksisAlias,
   ksisChange,
   ksisStudent,
@@ -34,7 +35,7 @@ export async function loadRoster(centreId: string): Promise<RosterStudent[]> {
 
 export async function loadAliases(centreId: string): Promise<Aliases> {
   const rows = await db.select({ written: ksisAlias.written, guid: ksisAlias.studentGuid }).from(ksisAlias).where(eq(ksisAlias.centreId, centreId));
-  return new Map(rows.filter((r) => r.guid !== NON_STUDENT).map((r) => [r.written, r.guid]));
+  return new Map(rows.filter((r) => r.guid !== NON_STUDENT && !r.guid.startsWith(OTHER_CENTRE)).map((r) => [r.written, r.guid]));
 }
 
 /**
@@ -72,6 +73,193 @@ export async function saveNonStudents(centreId: string, text: string, actor: str
   });
   await recheckWaiting(centreId, true);
   return names.length;
+}
+
+// ─── Students who belong to another centre, and nicknames ───────────────────────
+
+/**
+ * Students who come to this centre but are in another centre's KSIS (a Mason student
+ * who sometimes works at Liberty). Their rows are moved to that centre and entered into
+ * its KSIS. Stored beside the not-in-KSIS list, with "centre:<id>" as the student id.
+ */
+const OTHER_CENTRE = 'centre:';
+
+export type Transfer = { name: string; centreId: string };
+
+export async function loadTransfers(centreId: string): Promise<Transfer[]> {
+  const rows = await db.select({ name: ksisAlias.studentName, guid: ksisAlias.studentGuid }).from(ksisAlias).where(eq(ksisAlias.centreId, centreId));
+  return rows
+    .filter((r) => r.guid.startsWith(OTHER_CENTRE))
+    .map((r) => ({ name: r.name, centreId: r.guid.slice(OTHER_CENTRE.length) }))
+    .sort((a, b) => a.name.localeCompare(b.name));
+}
+
+/** Replaces the list of students who belong to `targetCentreId`, then moves any of their rows already read. */
+export async function saveTransfers(centreId: string, targetCentreId: string, text: string, actor: string): Promise<{ saved: number; moved: number }> {
+  if (targetCentreId === centreId) throw new Error('Choose the other centre.');
+  const [target] = await db.select({ id: centreT.id }).from(centreT).where(eq(centreT.id, targetCentreId));
+  if (!target) throw new Error('That centre does not exist.');
+  const names = [...new Set(text.split(/\n/).map((l) => l.trim()).filter((l) => normaliseName(l)))];
+  const guid = `${OTHER_CENTRE}${targetCentreId}`;
+  await db.transaction(async (tx) => {
+    await tx.delete(ksisAlias).where(and(eq(ksisAlias.centreId, centreId), eq(ksisAlias.studentGuid, guid)));
+    if (names.length) {
+      await tx
+        .insert(ksisAlias)
+        .values(names.map((n) => ({ centreId, written: `>${targetCentreId.slice(0, 8)}:${normaliseName(n)}`, studentGuid: guid, studentName: n, createdBy: actor })))
+        .onConflictDoNothing();
+    }
+  });
+  const moved = await applyTransfers(centreId, actor);
+  return { saved: names.length, moved: moved.count };
+}
+
+/**
+ * Nicknames: "Liam = William" means a sheet that says Liam is the KSIS student William.
+ * Saved as remembered spellings, so matching treats them exactly like a spelling the
+ * instructor corrected once.
+ */
+const NICKNAME_BY = 'nickname';
+
+export async function loadNicknames(centreId: string): Promise<string[]> {
+  const rows = await db.select().from(ksisAlias).where(eq(ksisAlias.centreId, centreId));
+  return rows
+    .filter((r) => r.createdBy.startsWith(NICKNAME_BY))
+    .map((r) => `${r.createdBy.slice(NICKNAME_BY.length + 1) || r.written} = ${r.studentName}`)
+    .sort();
+}
+
+export async function saveNicknames(centreId: string, text: string, actor: string): Promise<{ saved: number; problems: string[] }> {
+  const roster = await loadRoster(centreId);
+  const problems: string[] = [];
+  const pairs: { nick: string; guid: string; name: string }[] = [];
+  for (const line of text.split(/\n/)) {
+    if (!line.trim()) continue;
+    const m = /^(.+?)\s*(?:=|→|->|goes by|is)\s*(.+)$/i.exec(line.trim());
+    if (!m) {
+      problems.push(`"${line.trim()}" — write it as Nickname = KSIS name`);
+      continue;
+    }
+    let [, a, b] = m as unknown as [string, string, string];
+    // "William goes by Liam" puts the KSIS name first.
+    if (/goes by/i.test(line)) [a, b] = [b, a];
+    const want = normaliseName(b);
+    const words = want.split(' ');
+    const hits = roster.filter((s) => {
+      const n = normaliseName(s.name);
+      return n === want || nameSimilarity(b, s.name) >= 0.9 || words.every((w) => n.split(' ').includes(w));
+    });
+    if (hits.length !== 1) {
+      problems.push(hits.length ? `"${b}" could be ${hits.map((h) => h.name).join(' or ')} — write the full KSIS name` : `No KSIS student called "${b}"`);
+      continue;
+    }
+    pairs.push({ nick: a.trim(), guid: hits[0]!.studentGuid, name: hits[0]!.name });
+  }
+  await db.transaction(async (tx) => {
+    const old = await tx.select().from(ksisAlias).where(eq(ksisAlias.centreId, centreId));
+    for (const r of old.filter((r) => r.createdBy.startsWith(NICKNAME_BY))) {
+      await tx.delete(ksisAlias).where(and(eq(ksisAlias.centreId, centreId), eq(ksisAlias.written, r.written)));
+    }
+    for (const p of pairs) {
+      await tx
+        .insert(ksisAlias)
+        .values({ centreId, written: normaliseName(p.nick), studentGuid: p.guid, studentName: p.name, createdBy: `${NICKNAME_BY}:${p.nick}` })
+        .onConflictDoUpdate({ target: [ksisAlias.centreId, ksisAlias.written], set: { studentGuid: p.guid, studentName: p.name, createdBy: `${NICKNAME_BY}:${p.nick}` } });
+    }
+  });
+  await recheckWaiting(centreId, true);
+  void actor;
+  return { saved: pairs.length, problems };
+}
+
+/**
+ * Moves rows written for another centre's students to that centre: a copy of the row
+ * goes into a scan at the other centre (same PDF), is matched against that centre's
+ * KSIS students, and is entered by its own KSIS session; the original is set aside
+ * here with a note. Returns how many moved and which centres received rows.
+ */
+export async function applyTransfers(centreId: string, actor = 'CenterLine'): Promise<{ count: number; centres: string[] }> {
+  const transfers = await loadTransfers(centreId);
+  if (!transfers.length) return { count: 0, centres: [] };
+  const roster = await loadRoster(centreId);
+  const rows = await db
+    .select()
+    .from(timesheetRow)
+    .where(and(eq(timesheetRow.centreId, centreId), inArray(timesheetRow.status, ['needs_review', 'unmatched', 'ready'])));
+  const centres = new Set<string>();
+  let count = 0;
+  for (const row of rows) {
+    if (row.chosenGuid) continue;
+    const raw = row.raw as ExtractedRow;
+    const second = row.secondRead as ExtractedRow | null;
+    const names = [raw.name, second?.name].filter((x): x is string => !!x && !!normaliseName(x));
+    const t = transfers.find((tr) => names.some((w) => nameSimilarity(w, tr.name) >= 0.8));
+    if (!t) continue;
+    if (roster.some((s) => names.some((w) => nameSimilarity(w, s.name) >= 0.95))) continue;
+    await moveRow(row, t.centreId, actor);
+    centres.add(t.centreId);
+    count++;
+  }
+  return { count, centres: [...centres] };
+}
+
+async function moveRow(row: TimesheetRow, targetCentreId: string, actor: string) {
+  const [[src], [dst], [upload]] = await Promise.all([
+    db.select({ name: centreT.name }).from(centreT).where(eq(centreT.id, row.centreId)),
+    db.select({ name: centreT.name }).from(centreT).where(eq(centreT.id, targetCentreId)),
+    db.select().from(timesheetUpload).where(eq(timesheetUpload.id, row.uploadId)),
+  ]);
+  if (!src || !dst || !upload) return;
+  const fileName = `From ${src.name} (${upload.id.slice(0, 8)}): ${upload.fileName}`;
+  let [dest] = await db
+    .select({ id: timesheetUpload.id })
+    .from(timesheetUpload)
+    .where(and(eq(timesheetUpload.centreId, targetCentreId), eq(timesheetUpload.fileName, fileName)));
+  if (!dest) {
+    [dest] = await db
+      .insert(timesheetUpload)
+      .values({
+        centreId: targetCentreId,
+        uploadedBy: null,
+        fileName,
+        pdf: upload.pdf,
+        pageCount: upload.pageCount,
+        classDate: upload.classDate,
+        datesWritten: upload.datesWritten,
+        model: upload.model,
+        status: 'done',
+      })
+      .returning({ id: timesheetUpload.id });
+  }
+  if (!dest) return;
+  const [copy] = await db
+    .insert(timesheetRow)
+    .values({
+      uploadId: dest.id,
+      centreId: targetCentreId,
+      page: row.page,
+      line: row.line,
+      raw: row.raw,
+      secondRead: row.secondRead,
+      classDate: row.classDate ?? upload.classDate,
+      subject: row.subject,
+      levelSheet: row.levelSheet,
+      marks: row.marks,
+      allPerfect: row.allPerfect,
+      time: row.time,
+      status: 'needs_review',
+    })
+    .returning();
+  if (copy) await reclassify(copy, {}, 'moved', `Moved here from ${src.name}: this student is in ${dst.name}'s KSIS`, actor);
+  const [setAside] = await db
+    .update(timesheetRow)
+    .set({ status: 'ignored', issues: [`Moved to ${dst.name}: this student is in ${dst.name}'s KSIS, so it is entered there`], ksisPlan: null, updatedAt: new Date() })
+    .where(eq(timesheetRow.id, row.id))
+    .returning();
+  if (setAside) {
+    await syncUnmatched(setAside);
+    await addVersion(db, setAside, 'moved', `Moved to ${dst.name}`, actor);
+  }
 }
 
 /** "12/2/26" -> "2026-12-02". Null when it is not a date. */
@@ -295,6 +483,8 @@ export async function processUpload(uploadId: string): Promise<void> {
       })
       .where(eq(timesheetUpload.id, uploadId));
   });
+  // Another centre's students on this centre's sheet go to that centre.
+  await applyTransfers(upload.centreId);
 }
 
 function unmatchedValues(r: TimesheetRow, classDate: string) {

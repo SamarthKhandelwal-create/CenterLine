@@ -6,7 +6,7 @@ import { db } from '@/db';
 import { ksisAlias, timesheetUpload } from '@/db/schema';
 import { requireInstructor } from '@/lib/auth/current-user';
 import { autoEnter } from '@/lib/ksis/auto';
-import { applyNote, cancelUndo, editRow, requestUndo, revertRow, saveNonStudents, setIgnored, type RowEdit } from '@/lib/timesheets/service';
+import { applyNote, cancelUndo, editRow, requestUndo, revertRow, saveNicknames, saveNonStudents, saveTransfers, setIgnored, type RowEdit } from '@/lib/timesheets/service';
 
 // Every action here re-checks that the caller is the centre's instructor, on the
 // server, whatever the page showed them.
@@ -99,6 +99,28 @@ export async function setNonStudents(text: string): Promise<{ saved: number }> {
   revalidatePath('/timesheets/unmatched');
   revalidatePath('/timesheets');
   return { saved };
+}
+
+export async function setTransfers(targetCentreId: string, text: string): Promise<{ saved: number; moved: number; error?: string }> {
+  const { centre, user } = await requireInstructor();
+  try {
+    const res = await saveTransfers(centre.id, targetCentreId, text, user.name);
+    revalidatePath('/timesheets/unmatched');
+    revalidatePath('/timesheets');
+    await autoEnter(centre, user.name);
+    return res;
+  } catch (err) {
+    return { saved: 0, moved: 0, error: (err as Error).message };
+  }
+}
+
+export async function setNicknames(text: string): Promise<{ saved: number; problems: string[] }> {
+  const { centre, user } = await requireInstructor();
+  const res = await saveNicknames(centre.id, text, user.name);
+  revalidatePath('/timesheets/unmatched');
+  revalidatePath('/timesheets');
+  await autoEnter(centre, user.name);
+  return res;
 }
 
 export async function forgetSpelling(written: string): Promise<void> {

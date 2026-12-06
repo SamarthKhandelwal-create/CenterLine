@@ -1,6 +1,10 @@
 import { NextResponse } from 'next/server';
 import { z } from 'zod';
 import { isAuthorizedBot } from '@/lib/ksis/bot-auth';
+import { ne } from 'drizzle-orm';
+import { db } from '@/db';
+import { centre } from '@/db/schema';
+import { autoEnter } from '@/lib/ksis/auto';
 import { botReport } from '@/lib/ksis/jobs';
 
 export const runtime = 'nodejs';
@@ -22,5 +26,11 @@ export async function POST(request: Request) {
   const { centreId, jobId, ...update } = parsed.data;
   const res = await botReport(jobId, centreId, update);
   if (!res) return NextResponse.json({ error: 'unknown job' }, { status: 404 });
+  // One KSIS session at a time: when this centre's ends, the other centre gets its turn
+  // if it has rows waiting (rows moved over from this centre's sheets, for instance).
+  if (update.status === 'stopped' || update.status === 'failed') {
+    const others = await db.select({ id: centre.id, name: centre.name }).from(centre).where(ne(centre.id, centreId));
+    for (const c of others) await autoEnter(c, 'CenterLine');
+  }
   return NextResponse.json(res);
 }

@@ -1,10 +1,11 @@
 import Link from 'next/link';
-import { desc, eq } from 'drizzle-orm';
+import { desc, eq, ne } from 'drizzle-orm';
 import { db } from '@/db';
-import { timesheetUnmatched } from '@/db/schema';
+import { centre as centreT, timesheetUnmatched } from '@/db/schema';
 import { requireInstructor } from '@/lib/auth/current-user';
-import { loadNonStudents } from '@/lib/timesheets/service';
+import { loadNicknames, loadNonStudents, loadTransfers } from '@/lib/timesheets/service';
 import { NonStudentsForm } from './non-students-form';
+import { NicknamesForm, TransfersForm } from './list-forms';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 
@@ -24,7 +25,12 @@ export default async function UnmatchedPage() {
     .where(eq(timesheetUnmatched.centreId, centre.id))
     .orderBy(desc(timesheetUnmatched.classDate), desc(timesheetUnmatched.createdAt))
     .limit(500);
-  const nonStudents = await loadNonStudents(centre.id);
+  const [nonStudents, transfers, nicknames, others] = await Promise.all([
+    loadNonStudents(centre.id),
+    loadTransfers(centre.id),
+    loadNicknames(centre.id),
+    db.select({ id: centreT.id, name: centreT.name }).from(centreT).where(ne(centreT.id, centre.id)),
+  ]);
 
   return (
     <div className="space-y-4">
@@ -51,6 +57,31 @@ export default async function UnmatchedPage() {
         </CardHeader>
         <CardContent>
           <NonStudentsForm initial={nonStudents} />
+        </CardContent>
+      </Card>
+      {others.map((o) => (
+        <Card key={o.id}>
+          <CardHeader>
+            <CardTitle className="text-base">Students in {o.name}&apos;s KSIS</CardTitle>
+            <p className="text-sm text-muted-foreground">
+              Students who sometimes work here but are enrolled at {o.name}. Their rows move to {o.name}&apos;s time sheets
+              and are entered into its KSIS.
+            </p>
+          </CardHeader>
+          <CardContent>
+            <TransfersForm targetCentreId={o.id} targetName={o.name} initial={transfers.filter((t) => t.centreId === o.id).map((t) => t.name)} />
+          </CardContent>
+        </Card>
+      ))}
+      <Card>
+        <CardHeader>
+          <CardTitle className="text-base">Nicknames</CardTitle>
+          <p className="text-sm text-muted-foreground">
+            Names students write that differ from KSIS, such as Liam for William. Write the nickname, then the KSIS name.
+          </p>
+        </CardHeader>
+        <CardContent>
+          <NicknamesForm initial={nicknames} />
         </CardContent>
       </Card>
       <Card>
