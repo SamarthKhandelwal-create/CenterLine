@@ -225,11 +225,25 @@ describe('planEntry', () => {
     if (plan.kind === 'write') expect(plan.warnings[0]).toMatch(/planned for 11\/18/);
   });
 
-  it('holds a packet planned too far from the sheet date, suggesting that day', () => {
+  it('puts the exact packet on its planned day even far from the sheet date, when its boxes are empty', () => {
     const plan = planEntry(sampleCard(), at('2026-12-20', 146, '-----'));
-    expect(plan.kind === 'review' && plan.suggestedDate).toBe('2026-11-17');
+    expect(plan.kind === 'write' && plan.date).toBe('2026-11-17');
+    expect(plan.kind === 'write' && plan.warnings.join(' ')).toMatch(/exact packet/);
     const fixed = planEntry(sampleCard(), at('2026-12-20', 146, '-----', { targetDate: '2026-11-17' }));
     expect(fixed.kind === 'write' && fixed.row).toBe(0);
+  });
+
+  it('fixes a dropped hundreds digit when exactly one nearby packet fits (C 46 for C 146)', () => {
+    const plan = planEntry(sampleCard(), at('2026-11-17', 46, '-----'));
+    expect(plan.kind === 'write' && plan.date).toBe('2026-11-17');
+    expect(plan.kind === 'write' && plan.warnings.join(' ')).toMatch(/read as C46/);
+  });
+
+  it('fixes a misread level letter only within a week and only when one packet has that sheet', () => {
+    const near = planEntry(sampleCard(), { classDate: '2026-11-17', levelSheets: [{ level: 'B', sheet: 151 }], marks: parseMarks('-----') });
+    expect(near.kind === 'write' && near.date).toBe('2026-11-18');
+    const far = planEntry(sampleCard(), { classDate: '2026-12-10', levelSheets: [{ level: 'B', sheet: 151 }], marks: parseMarks('-----') });
+    expect(far.kind).toBe('review');
   });
 
   it('puts a second packet of the day (working ahead) on the row KSIS planned it for', () => {
@@ -263,8 +277,14 @@ describe('planEntry', () => {
     expect(notTheFirst.kind === 'write' && notTheFirst.row).toBe(4);
   });
 
-  it('refuses more sheets than planned', () => {
-    expect(planEntry(sampleCard(), at('2026-11-17', 146, '------')).kind).toBe('review');
+  it('carries sheets beyond the packet on to the next planned packet', () => {
+    const plan = planEntry(sampleCard(), at('2026-11-17', 146, '------'));
+    expect(plan.kind).toBe('write');
+    if (plan.kind === 'write') {
+      expect(plan.cells).toHaveLength(5);
+      expect(plan.remainder?.marks).toBe('-');
+      expect(plan.remainder?.levelSheet).toMatch(/151$/);
+    }
   });
 
   it('never overwrites a different grade — KSIS wins — and recognises one already there', () => {
@@ -316,13 +336,15 @@ describe('written sheet counts', () => {
   it('fills exactly the written count for a line', () => {
     const three = planEntry(sampleCard(), at('2026-11-17', 146, '~(3)'));
     expect(three.kind === 'write' && three.cells.length).toBe(3);
-    expect(planEntry(sampleCard(), at('2026-11-17', 146, '~(6)')).kind).toBe('review');
+    const six = planEntry(sampleCard(), at('2026-11-17', 146, '~(6)'));
+    expect(six.kind === 'write' && six.remainder?.marks).toBe('-');
   });
 });
 
 describe('second reading', () => {
-  it('holds the row when the readings disagree on how many sheets were marked (a missed dash)', () => {
-    expect(planEntry(sampleCard(), at('2026-11-17', 146, '--99', { marksAlts: [parseMarks('---99')] })).kind).toBe('review');
+  it('takes the reading that completes the packet when the readings disagree on how many sheets (a missed dash)', () => {
+    const plan = planEntry(sampleCard(), at('2026-11-17', 146, '--99', { marksAlts: [parseMarks('---99')] }));
+    expect(plan.kind === 'write' && plan.cells.map((c) => c.value)).toEqual(['***', '***', '***', '90', '90']);
   });
 
   it('never lets the percentage reading contradict an ordinary one that fits', () => {
@@ -342,8 +364,10 @@ describe('second reading', () => {
     expect(plan.kind === 'write' && plan.cells.map((c) => c.value)).toEqual(['***', '90', '***', '70', '***']);
   });
 
-  it('holds the row when both readings fit with different grades', () => {
-    expect(planEntry(sampleCard(), at('2026-11-17', 146, '-89-8', { marksAlts: [parseMarks('-99-8')] })).kind).toBe('review');
+  it('uses the main reading when both readings fit with different grades, and notes it', () => {
+    const plan = planEntry(sampleCard(), at('2026-11-17', 146, '-89-8', { marksAlts: [parseMarks('-99-8')] }));
+    expect(plan.kind === 'write' && plan.cells.map((c) => c.value)).toEqual(['***', '80', '90', '***', '80']);
+    expect(plan.kind === 'write' && plan.warnings.join(' ')).toMatch(/readings differed/);
   });
 
   it('pairs rows across readings even when one reader skipped a line', () => {
@@ -373,14 +397,14 @@ describe('KSIS-confirmed matching (strict)', () => {
     expect(c.shortlist[0]?.levelSheets).toEqual([{ level: 'B', sheet: 21 }, { level: 'A', sheet: 21 }]);
   });
 
-  it('confirms an uncertain student only within a week of the sheet date, from the first sheet', () => {
+  it('confirms an uncertain student from the exact packet: within a week, or up to 30 days when it is the only one', () => {
     const strict = { strict: true };
     expect(planEntry(sampleCard(), at('2026-11-17', 146, '-----', strict)).kind).toBe('write');
     expect(planEntry(sampleCard(), at('2026-11-20', 146, '-----', strict)).kind).toBe('write'); // 3 days back
     expect(planEntry(sampleCard(), at('2026-11-17', 151, '-----', strict)).kind).toBe('write'); // 1 day ahead
-    expect(planEntry(sampleCard(), at('2026-11-05', 146, '-----', strict)).kind).toBe('review'); // 12 days ahead
-    expect(planEntry(sampleCard(), at('2026-11-30', 146, '-----', strict)).kind).toBe('review'); // 13 days back
-    expect(planEntry(sampleCard(), at('2026-11-17', 148, '-----', strict)).kind).toBe('review'); // not the first sheet
+    expect(planEntry(sampleCard(), at('2026-11-30', 146, '-----', strict)).kind).toBe('write'); // 13 days back, the only 146
+    expect(planEntry(sampleCard(), at('2027-01-30', 146, '-----', strict)).kind).toBe('review'); // far beyond 30 days
+    expect(planEntry(sampleCard(), at('2026-11-12', 148, '-----', strict)).kind).toBe('review'); // not the first sheet, not that day
   });
 
   it('skips a crossed-off name as already entered', () => {

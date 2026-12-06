@@ -262,6 +262,36 @@ async function moveRow(row: TimesheetRow, targetCentreId: string, actor: string)
   }
 }
 
+/**
+ * What the instructor has corrected in earlier readings at this centre — level-sheets
+ * and marks typed over what the reader saw — as short lines for the next reading.
+ */
+export async function readingHints(centreId: string, limit = 25): Promise<string> {
+  const rows = await db
+    .select({ raw: timesheetRow.raw, levelSheet: timesheetRow.levelSheet, marks: timesheetRow.marks, secondRead: timesheetRow.secondRead, targetDate: timesheetRow.targetDate })
+    .from(timesheetRow)
+    .where(eq(timesheetRow.centreId, centreId))
+    .orderBy(desc(timesheetRow.updatedAt))
+    .limit(2000);
+  const lines: string[] = [];
+  const seen = new Set<string>();
+  for (const r of rows) {
+    // A carried-over remainder (no second reading, pinned to a day) is not a correction.
+    if (!r.secondRead && r.targetDate) continue;
+    const raw = r.raw as ExtractedRow;
+    const parts: string[] = [];
+    if (r.levelSheet && r.levelSheet.replace(/\s/g, '') !== raw.levelSheet.replace(/\s/g, '')) parts.push(`level-sheet read "${raw.levelSheet}" was ${r.levelSheet}`);
+    if (r.marks && r.marks.replace(/\s/g, '') !== raw.marks.replace(/\s/g, '')) parts.push(`marks read "${raw.marks}" were ${r.marks}`);
+    if (!parts.length) continue;
+    const line = `- ${parts.join('; ')}`;
+    if (seen.has(line)) continue;
+    seen.add(line);
+    lines.push(line);
+    if (lines.length >= limit) break;
+  }
+  return lines.join('\n');
+}
+
 /** "12/2/26" -> "2026-12-02". Null when it is not a date. */
 export function parseWrittenDate(s: string, fallbackYear: number): string | null {
   const m = /^\s*(\d{1,2})\s*[/.-]\s*(\d{1,2})(?:\s*[/.-]\s*(\d{2,4}))?\s*$/.exec(s);
@@ -369,6 +399,7 @@ export async function processUpload(uploadId: string): Promise<void> {
   if (!upload) throw new Error('Upload not found');
 
   const pages = await splitPdf(readPdf(upload.pdf));
+  const hints = await readingHints(upload.centreId);
   type Usage = { inputTokens: number; outputTokens: number };
   type PageResult = { ok: true; page: ExtractedPage; second: ExtractedPage | null; usage: Usage } | { ok: false; error: string };
   const results: PageResult[] = new Array(pages.length);
@@ -381,8 +412,8 @@ export async function processUpload(uploadId: string): Promise<void> {
         try {
           // Both readings at once. A failed second reading only loses the cross-check.
           const [a, b] = await Promise.all([
-            extractPage(pages[i]!),
-            checkModel ? extractPage(pages[i]!, checkModel).catch(() => null) : Promise.resolve(null),
+            extractPage(pages[i]!, undefined, hints),
+            checkModel ? extractPage(pages[i]!, checkModel, hints).catch(() => null) : Promise.resolve(null),
           ]);
           results[i] = {
             ok: true,
@@ -1004,8 +1035,44 @@ export async function recordBotResult(centreId: string, r: BotResult): Promise<{
       });
     }
     if (u) await addVersion(db, u, 'ksis_entered', status === 'entered' ? `Entered in KSIS: ${describePlan(r.plan)}` : describePlan(r.plan), 'KSIS bot');
+    if (u && r.plan.kind === 'write' && r.plan.remainder) await addRemainderRow(u, r.plan.remainder);
   }
   return { ok: true };
+}
+
+/**
+ * The sheets marked beyond a packet's end, as their own row on the next planned packet
+ * (same line of the scan, pinned to that packet's day). Checked like any other row, so
+ * it goes in on the bot's next pass. Never added twice for the same row.
+ */
+async function addRemainderRow(row: TimesheetRow, rest: { levelSheet: string; date: string; marks: string }) {
+  const siblings = await db
+    .select({ id: timesheetRow.id, levelSheet: timesheetRow.levelSheet })
+    .from(timesheetRow)
+    .where(and(eq(timesheetRow.uploadId, row.uploadId), eq(timesheetRow.page, row.page), eq(timesheetRow.line, row.line)));
+  if (siblings.some((x) => x.id !== row.id && x.levelSheet === rest.levelSheet)) return;
+  const [copy] = await db
+    .insert(timesheetRow)
+    .values({
+      uploadId: row.uploadId,
+      centreId: row.centreId,
+      page: row.page,
+      line: row.line,
+      raw: row.raw,
+      // The second reading was about the whole line, not this remainder.
+      secondRead: null,
+      classDate: row.classDate,
+      subject: row.subject ?? (row.raw as ExtractedRow).subject,
+      chosenGuid: row.studentGuid,
+      levelSheet: rest.levelSheet,
+      marks: rest.marks,
+      allPerfect: false,
+      allowPartial: true,
+      targetDate: rest.date,
+      status: 'needs_review',
+    })
+    .returning();
+  if (copy) await reclassify(copy, {}, 'carried_over', `The sheets after the end of the previous packet, carried on to ${rest.levelSheet} on ${rest.date}`, 'KSIS bot');
 }
 
 export async function recordUndoResult(centreId: string, changeId: string, ok: boolean, note: string): Promise<void> {

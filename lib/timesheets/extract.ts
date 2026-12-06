@@ -83,7 +83,12 @@ export async function splitPdf(pdf: Uint8Array): Promise<Uint8Array[]> {
   return pages;
 }
 
-export async function extractPage(pagePdf: Uint8Array, model: string = timesheetModel()): Promise<{ page: ExtractedPage; usage: Usage }> {
+/**
+ * `hints`: corrections the instructor has made to earlier readings at this centre
+ * (lib/timesheets/service.ts → readingHints). Shown to the reader so the same misread
+ * is less likely next time: the system learns from each fix.
+ */
+export async function extractPage(pagePdf: Uint8Array, model: string = timesheetModel(), hints = ''): Promise<{ page: ExtractedPage; usage: Usage }> {
   // Server-side refusal fallback where the model supports it (not Haiku).
   const fallback = /opus-5-5|sonnet-5-5|fable/.test(model)
     ? { betas: ['server-side-fallback-2026-07-01'], fallbacks: 'default' as const }
@@ -106,7 +111,7 @@ export async function extractPage(pagePdf: Uint8Array, model: string = timesheet
               data: Buffer.from(pagePdf).toString('base64'),
             },
           },
-          { type: 'text', text: INSTRUCTIONS },
+          { type: 'text', text: hints ? `${INSTRUCTIONS}\n\nThe instructor corrected these earlier readings from this centre's sheets. Watch for the same handwriting habits; still write what is on the page:\n${hints}` : INSTRUCTIONS },
         ],
       },
     ],

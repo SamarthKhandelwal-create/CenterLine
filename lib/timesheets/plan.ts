@@ -74,7 +74,22 @@ export type EntryInput = {
 export type CellWrite = { col: number; value: KsisScore };
 
 export type EntryPlan =
-  | { kind: 'write'; row: number; date: string; level: string; from: number; to: number; cells: CellWrite[]; warnings: string[] }
+  | {
+      kind: 'write';
+      row: number;
+      date: string;
+      level: string;
+      from: number;
+      to: number;
+      cells: CellWrite[];
+      warnings: string[];
+      /**
+       * More sheets were marked than this packet holds: the rest belong to the next
+       * planned packet. The bot enters this packet, then CenterLine adds a row for the
+       * rest (marks in the sheet notation), pinned to that packet's day.
+       */
+      remainder?: { levelSheet: string; date: string; marks: string };
+    }
   | { kind: 'already_entered'; row: number; date: string; warnings: string[] }
   | {
       kind: 'review';
@@ -95,6 +110,14 @@ const AHEAD_DAYS = 14;
 /** For a student who is not certain, only packets close to the sheet's date confirm who it is. */
 const STRICT_BACK_DAYS = 7;
 const STRICT_AHEAD_DAYS = 7;
+/**
+ * The exact packet (level and first sheet) planned with empty boxes is strong evidence
+ * on its own: it is accepted this far from the sheet's date when it is the only one.
+ * Covers misdated pages and packets done well ahead or late.
+ */
+const EXACT_DAYS = 60;
+/** A misread sheet number (C 41 for C 141) is accepted only this close, and only when one packet fits. */
+const MISREAD_DAYS = 14;
 
 export function planEntry(card: CardRow[], input: EntryInput): EntryPlan {
   if (input.levelSheets.length === 0) return { kind: 'review', reason: 'No level and sheet number could be read' };
@@ -104,7 +127,7 @@ export function planEntry(card: CardRow[], input: EntryInput): EntryPlan {
   // Where on the card could this be? A planned packet that contains the written sheet
   // (students can start partway through a packet), at the written level — or, for a
   // misread level, the sheet number alone on the sheet's own date.
-  type Option = { row: CardRow; start: number; how: 'date' | 'chosen' | 'nearby' | 'level'; dist: number };
+  type Option = { row: CardRow; start: number; how: 'date' | 'chosen' | 'nearby' | 'level' | 'far' | 'misread' | 'letter'; dist: number; read?: string };
   const options: Option[] = [];
   const back = input.strict ? STRICT_BACK_DAYS : BACK_DAYS;
   const ahead = input.strict ? STRICT_AHEAD_DAYS : AHEAD_DAYS;
@@ -114,8 +137,9 @@ export function planEntry(card: CardRow[], input: EntryInput): EntryPlan {
     if (input.targetDate ? r.date !== input.targetDate : d > ahead || -d > back) continue;
     for (const ls of input.levelSheets) {
       if (ls.level !== '' && ls.level !== r.level) continue;
-      // An uncertain student must match the packet's first sheet exactly.
-      const ok = input.strict ? ls.sheet === r.from : ls.sheet >= r.from && ls.sheet <= r.to;
+      // An uncertain student must match the packet's first sheet exactly (or, on the
+      // sheet's own date, a sheet inside it).
+      const ok = input.strict ? ls.sheet === r.from || (d === 0 && ls.sheet > r.from && ls.sheet <= r.to) : ls.sheet >= r.from && ls.sheet <= r.to;
       if (!ok) continue;
       options.push({ row: r, start: ls.sheet, how: input.targetDate ? 'chosen' : d === 0 ? 'date' : 'nearby', dist: d });
       break;
@@ -124,6 +148,7 @@ export function planEntry(card: CardRow[], input: EntryInput): EntryPlan {
   if (!options.length && input.trustSheetNumber && !input.targetDate) {
     for (const r of card) if (r.date === classDate && !used.has(r.date) && input.levelSheets.some((ls) => ls.sheet === r.from)) options.push({ row: r, start: r.from!, how: 'level', dist: 0 });
   }
+  if (!options.length && !input.targetDate) options.push(...fallbackOptions(card, input, used));
   if (!options.length) return explainNoMatch(card, input);
   // The sheet's own date first, then the most recent past, then the near future;
   // a packet starting exactly at the written sheet before one it starts partway into.
@@ -138,6 +163,9 @@ export function planEntry(card: CardRow[], input: EntryInput): EntryPlan {
     if (how === 'chosen' && date !== classDate) warnings.push(`Entered on ${fmt(date)}, the day the instructor chose, not ${fmt(classDate)}`);
     if (how === 'nearby') warnings.push(`${target.level} ${target.from}–${target.to} is planned for ${fmt(date)} (homework, or working ahead), so it goes on that row`);
     if (how === 'level') warnings.push(`The sheet's level did not match, but the sheet number is exactly ${target.level} ${target.from}, planned for this day`);
+    if (how === 'far') warnings.push(`${target.level} ${target.from}–${target.to} is planned for ${fmt(date)}, ${Math.abs(days(classDate, date))} days from the sheet's date; it is the exact packet and its boxes were empty, so it goes there`);
+    if (how === 'misread') warnings.push(`The sheet number was read as ${options[0]?.read ?? '?'}; the only nearby packet that fits is ${target.level} ${target.from}–${target.to} on ${fmt(date)}`);
+    if (how === 'letter') warnings.push(`The level letter was read differently; ${target.level} ${target.from}–${target.to} on ${fmt(date)} is the only packet with that sheet number nearby`);
     if (start !== target.from) warnings.push(`Starts at sheet ${start}, partway through the ${target.from}–${target.to} packet`);
 
     // Sheets from the written one to the end of the packet. Fewer is normal — counts vary.
@@ -145,13 +173,28 @@ export function planEntry(card: CardRow[], input: EntryInput): EntryPlan {
     const primary = scoresFor(input.marks, available, target, start, date);
     const alts = (input.marksAlts ?? []).map((m) => scoresFor(m, available, target, start, date));
     let chosen: Fit | null = null;
-    if (primary.kind === 'fit') {
-      const clash = alts.find((a) => a.kind === 'fit' && a.scores.join() !== primary.scores.join());
-      if (clash && clash.kind === 'fit') {
-        firstProblem ??= { kind: 'review', reason: `The two readings of the marks disagree (${primary.scores.join(' ')} vs ${clash.scores.join(' ')}) — check the paper` };
-        continue;
-      }
-      chosen = primary;
+    // A reading that spills past the packet is the weakest fit: another reading (or the
+    // percentage reading) that fits the packet exactly wins over it.
+    if (primary.kind === 'fit' && primary.overflow?.length) {
+      const exact = [...alts, ...(input.marksFallbacks ?? []).map((m) => scoresFor(m, available, target, start, date))].find(
+        (a): a is Fit => a.kind === 'fit' && !a.overflow?.length,
+      );
+      if (exact) chosen = { ...exact, warnings: [...exact.warnings, 'Used the reading of the marks that fits the planned packet exactly'] };
+    }
+    if (chosen) {
+      // decided above
+    } else if (primary.kind === 'fit') {
+      const clash = alts.find((a): a is Fit => a.kind === 'fit' && a.scores.join() !== primary.scores.join());
+      if (clash) {
+        // Two readings that both fit: take the one that completes the packet (a missed
+        // dash is the usual difference), else the main reading. Noted on the row.
+        const fills = (f: Fit) => f.scores.length === available;
+        const pick = fills(clash) && !fills(primary) ? clash : primary;
+        chosen = {
+          ...pick,
+          warnings: [...pick.warnings, `The two readings differed (${primary.scores.join(' ')} vs ${clash.scores.join(' ')}); used ${pick === primary ? 'the main reading' : 'the one that completes the packet'}`],
+        };
+      } else chosen = primary;
     } else {
       const fitting = alts.filter((a): a is Fit => a.kind === 'fit');
       const fallbacks = (input.marksFallbacks ?? []).map((m) => scoresFor(m, available, target, start, date)).filter((a): a is Fit => a.kind === 'fit');
@@ -183,8 +226,19 @@ export function planEntry(card: CardRow[], input: EntryInput): EntryPlan {
       kept ??= { row: target.row, date, reason: conflict };
       continue;
     }
-    if (cells.length === 0) return { kind: 'already_entered', row: target.row, date, warnings };
-    return { kind: 'write', row: target.row, date, level: target.level, from: target.from!, to: target.to!, cells, warnings };
+    if (cells.length === 0 && !chosen.overflow?.length) return { kind: 'already_entered', row: target.row, date, warnings };
+    let remainder: { levelSheet: string; date: string; marks: string } | undefined;
+    if (chosen.overflow?.length) {
+      const next = nextPacket(card, target);
+      if (!next) {
+        firstProblem ??= { kind: 'review', reason: `${chosen.scores.length + chosen.overflow.length} sheets marked from sheet ${start}, but the packet KSIS planned for ${fmt(date)} ends at ${target.to}, and no next packet is planned` };
+        continue;
+      }
+      remainder = { levelSheet: `${next.level}${next.from}`, date: next.date, marks: chosen.overflow.map(toNotation).join('') };
+      warnings.push(`${chosen.overflow.length} more sheet${chosen.overflow.length === 1 ? '' : 's'} marked than this packet holds; ${chosen.overflow.length === 1 ? 'it goes' : 'they go'} on the next packet, ${next.level} ${next.from} on ${fmt(next.date)}`);
+      if (cells.length === 0) return { kind: 'already_entered', row: target.row, date, warnings };
+    }
+    return { kind: 'write', row: target.row, date, level: target.level, from: target.from!, to: target.to!, cells, warnings, ...(remainder ? { remainder } : {}) };
   }
   if (kept) return { kind: 'already_entered', row: kept.row, date: kept.date, warnings: [kept.reason] };
   return firstProblem ?? explainNoMatch(card, input);
@@ -219,7 +273,7 @@ function days(from: string, to: string): number {
   return Math.round((Date.parse(`${to}T00:00:00Z`) - Date.parse(`${from}T00:00:00Z`)) / 86_400_000);
 }
 
-type Fit = { kind: 'fit'; scores: KsisScore[]; warnings: string[] };
+type Fit = { kind: 'fit'; scores: KsisScore[]; warnings: string[]; overflow?: KsisScore[] };
 type NoFit = Extract<EntryPlan, { kind: 'review' }>;
 
 /** The grades one reading of the marks gives for a packet of `planned` sheets — or why it does not fit. */
@@ -244,10 +298,66 @@ function scoresFor(marks: ParsedMarks, available: number, target: CardRow, start
     scores = tokens as KsisScore[];
   }
   if (scores.length > available) {
-    return { kind: 'review', reason: `${scores.length} sheets marked from sheet ${start}, but the packet KSIS planned for ${fmt(date)} ends at ${target.to}` };
+    // The rest go on to the next packet (see planEntry); a written count that says
+    // otherwise is a real disagreement.
+    if (marks.count != null && marks.count <= available) {
+      return { kind: 'review', reason: `${scores.length} sheets marked from sheet ${start}, but the packet KSIS planned for ${fmt(date)} ends at ${target.to}` };
+    }
+    void date;
+    return { kind: 'fit', scores: scores.slice(0, available), overflow: scores.slice(available), warnings };
   }
   if (scores.length < available) warnings.push(`${scores.length} of ${available} sheets marked (${start}–${start + scores.length - 1}); the rest left blank`);
   return { kind: 'fit', scores, warnings };
+}
+
+function emptyBoxes(r: CardRow): boolean {
+  return r.scores.every((v) => normaliseScore(v) == null);
+}
+
+/** The packet planned after `target` on the card, if its boxes are empty and it follows on. */
+function nextPacket(card: CardRow[], target: CardRow): CardRow | null {
+  const later = card.filter((r) => r.date > target.date && r.from != null && r.to != null).sort((a, b) => a.date.localeCompare(b.date));
+  const next = later[0];
+  if (!next || !emptyBoxes(next) || days(target.date, next.date) > AHEAD_DAYS) return null;
+  // The same level continuing, or a new level starting at its first sheet.
+  if ((next.level === target.level && next.from === (target.to ?? 0) + 1) || next.from === 1 || next.level !== target.level) return next;
+  return null;
+}
+
+/**
+ * When nothing fits normally, the strongest remaining evidence, each accepted only when
+ * exactly one packet on the card fits it, with empty boxes:
+ *   far     the exact level and first sheet, up to EXACT_DAYS from the sheet's date;
+ *   misread the sheet number off by a dropped or added hundreds digit (C 41 for C 141);
+ *   letter  the exact sheet number at another level, within a week (a misread letter).
+ */
+function fallbackOptions(card: CardRow[], input: EntryInput, used: Set<string>) {
+  const open = card.filter((r) => r.from != null && r.to != null && !used.has(r.date) && emptyBoxes(r));
+  const near = (r: CardRow, limit: number) => Math.abs(days(input.classDate, r.date)) <= limit;
+  type O = { row: CardRow; start: number; how: 'far' | 'misread' | 'letter'; dist: number; read?: string };
+  const one = (hits: O[]): O[] => {
+    const rows = new Set(hits.map((h) => h.row.date));
+    return rows.size === 1 ? [hits[0]!] : [];
+  };
+  const far: O[] = [];
+  const farLimit = input.strict ? 30 : EXACT_DAYS;
+  for (const r of open) for (const ls of input.levelSheets) if ((ls.level === '' || ls.level === r.level) && ls.sheet === r.from && near(r, farLimit)) far.push({ row: r, start: r.from!, how: 'far', dist: days(input.classDate, r.date) });
+  if (far.length) return one(far);
+  const misread: O[] = [];
+  for (const r of open)
+    for (const ls of input.levelSheets) {
+      if (!(ls.level === '' || ls.level === r.level) || !near(r, MISREAD_DAYS)) continue;
+      if ([100, 200, -100, -200].some((k) => ls.sheet + k === r.from)) misread.push({ row: r, start: r.from!, how: 'misread', dist: days(input.classDate, r.date), read: `${ls.level}${ls.sheet}` });
+    }
+  if (misread.length) return one(misread);
+  if (input.strict) return [];
+  const letter: O[] = [];
+  for (const r of open) for (const ls of input.levelSheets) if (ls.level !== '' && ls.level !== r.level && ls.sheet === r.from && near(r, 7)) letter.push({ row: r, start: r.from!, how: 'letter', dist: days(input.classDate, r.date) });
+  return one(letter);
+}
+
+function toNotation(s: KsisScore): string {
+  return s === '***' || s === '100' ? '-' : s === '0' ? '0' : s.slice(0, 1);
 }
 
 /** KSIS shows "100" for the 100% button and "***" for a perfect first attempt. */
