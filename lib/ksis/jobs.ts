@@ -57,8 +57,15 @@ export async function startSession(centreId: string, centreName: string, started
   // One KSIS session on this computer at a time, across centres: KSIS allows one
   // session per account, and a second would sign the first out.
   const others = await db.select().from(ksisJob).where(inArray(ksisJob.status, LIVE));
-  if (others.some((j) => j.centreId !== centreId && isLive(j))) {
-    throw new Error('A KSIS session for the other centre is open. Stop it there first.');
+  const other = others.find((j) => j.centreId !== centreId && isLive(j));
+  if (other) {
+    // An idle session (only watching for new rows) gives way: it is asked to finish, and
+    // when it ends this centre's session starts by itself (app/api/ksis/job).
+    if (other.status === 'watching') {
+      await requestStop(other.centreId);
+      throw new Error("The other centre's KSIS session is finishing; this one starts by itself in a moment.");
+    }
+    throw new Error('A KSIS session for the other centre is working. This one starts by itself when it finishes.');
   }
   if (!process.env.KSIS_BOT_SECRET) throw new Error('KSIS_BOT_SECRET is not set in .env.local.');
 

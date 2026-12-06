@@ -4,6 +4,8 @@ import { db } from '@/db';
 import { ksisChange, timesheetRow } from '@/db/schema';
 import { requireInstructor } from '@/lib/auth/current-user';
 import { currentJob, isLive, requestStop, startSession } from '@/lib/ksis/jobs';
+import { autoEnter } from '@/lib/ksis/auto';
+import { retryKsisHeld } from '@/lib/timesheets/service';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -37,6 +39,11 @@ export async function POST(request: Request) {
     if (body.action === 'stop') {
       await requestStop(centre.id);
       return NextResponse.json({ ok: true });
+    }
+    if (body.action === 'retry') {
+      const queued = await retryKsisHeld(centre.id, user.name);
+      await autoEnter(centre, user.name);
+      return NextResponse.json({ ok: true, queued });
     }
     if (body.action === 'start' && (body.mode === 'check' || body.mode === 'enter')) {
       const origin = process.env.APP_URL || new URL(request.url).origin;

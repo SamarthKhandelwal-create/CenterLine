@@ -89,7 +89,8 @@ async function rememberSignIn(ctx: BrowserContext, page?: Page) {
   }
 }
 const LOGIN_TIMEOUT_MS = 15 * 60_000;
-const IDLE_TIMEOUT_MS = 30 * 60_000;
+/** Sessions start by themselves when there is work, so an idle one need not wait long. */
+const IDLE_TIMEOUT_MS = 5 * 60_000;
 const POLL_MS = 10_000;
 
 /** Score card sheet columns, read from the live KSIS grid (SpreadJS). */
@@ -972,7 +973,7 @@ async function session() {
           seen.set(item.rowId, item.updatedAt);
         }
       } else {
-        if (Date.now() - lastWork > IDLE_TIMEOUT_MS) throw new Stopped('Nothing new for 30 minutes.');
+        if (Date.now() - lastWork > IDLE_TIMEOUT_MS) throw new Stopped('Nothing new for 5 minutes.');
         await report({
           status: 'watching',
           message:

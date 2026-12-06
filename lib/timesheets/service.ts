@@ -1075,6 +1075,38 @@ async function addRemainderRow(row: TimesheetRow, rest: { levelSheet: string; da
   if (copy) await reclassify(copy, {}, 'carried_over', `The sheets after the end of the previous packet, carried on to ${rest.levelSheet} on ${rest.date}`, 'KSIS bot');
 }
 
+/**
+ * Puts rows the KSIS check held back in the queue again, to be judged under the current
+ * rules (after the rules improve, or KSIS's plan changed). Rows a person has edited
+ * since keep their state. Returns how many were queued.
+ */
+export async function retryKsisHeld(centreId: string, actor: string): Promise<number> {
+  // Held for review, moved to Not in KSIS, or set aside as a practice packet — each by
+  // the KSIS check (it left its plan on the row), never by a person.
+  const held = await db
+    .select()
+    .from(timesheetRow)
+    .where(and(eq(timesheetRow.centreId, centreId), inArray(timesheetRow.status, ['needs_review', 'unmatched', 'ignored'])));
+  let n = 0;
+  for (const row of held) {
+    const plan = row.ksisPlan as { kind?: string } | null;
+    if (plan?.kind !== 'review') continue;
+    if (!row.studentGuid && row.confirm !== 'plan') continue;
+    if (row.status === 'ignored' && !(row.warnings as string[]).some((w) => w.startsWith('Practice packet'))) continue;
+    const [u] = await db
+      .update(timesheetRow)
+      .set({ status: 'ready', issues: [], ksisPlan: null, updatedAt: new Date() })
+      .where(and(eq(timesheetRow.id, row.id), eq(timesheetRow.status, row.status)))
+      .returning();
+    if (u) {
+      await syncUnmatched(u);
+      await addVersion(db, u, 'retry', 'Sent to KSIS again under the current rules', actor);
+      n++;
+    }
+  }
+  return n;
+}
+
 export async function recordUndoResult(centreId: string, changeId: string, ok: boolean, note: string): Promise<void> {
   const [change] = await db.select().from(ksisChange).where(and(eq(ksisChange.id, changeId), eq(ksisChange.centreId, centreId)));
   if (!change) return;

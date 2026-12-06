@@ -108,6 +108,9 @@ export function KsisPanel() {
               <Button disabled={busy || !s} onClick={() => act({ action: 'start', mode: 'enter' })}>
                 Enter into KSIS
               </Button>
+              <Button variant="outline" disabled={busy || !s} onClick={() => act({ action: 'retry' })}>
+                Retry held rows
+              </Button>
             </div>
           </>
         )}
