@@ -18,6 +18,7 @@ import type { Db } from './client';
  * with, and this file is in version control. Set them in .env.local (gitignored):
  *
  *   LIBERTY_STAFF_PASSWORD=...
+ *   LIBERTY_INSTRUCTOR_PASSWORD=...
  *   MASON_INSTRUCTOR_PASSWORD=...
  *   MASON_STAFF_PASSWORD=...
  *   ANDERSON_INSTRUCTOR_PASSWORD=...
@@ -49,6 +50,15 @@ export const SHARED_STAFF = [
      * close-out or anybody's hours.
      */
     role: 'assistant' as const,
+  },
+  {
+    // The Liberty Township instructor: everything Mason West's instructor has — the
+    // roster, close-out, hours and time sheets into KSIS — for Liberty.
+    centreName: 'Kumon of Liberty Township',
+    email: 'sonam.liberty@ikumon.com',
+    name: 'Sonam Khandelwal',
+    passwordEnvVar: 'LIBERTY_INSTRUCTOR_PASSWORD',
+    role: 'instructor' as const,
   },
   {
     /**

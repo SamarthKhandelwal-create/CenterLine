@@ -56,7 +56,8 @@ export default async function TimesheetsHelpPage() {
           <li>
             That&apos;s it: the grades go into KSIS by themselves. A separate KSIS window opens while it works — leave it
             alone. The first time (or if KSIS has signed you out), <strong>sign in to KSIS in that window</strong>; it then
-            stays signed in. CenterLine never sees or stores your KSIS password.
+            stays signed in, for both centres. If KSIS is on the other centre, the window switches it to this one by itself
+            (Tools → Change Center Database). CenterLine never sees or stores your KSIS password.
           </li>
           <li>
             Watch the KSIS box on the page: each student appears as their grades go in. Work through{' '}

@@ -30,7 +30,7 @@
  */
 import '../db/load-env';
 import { chromium, type BrowserContext, type Page } from 'playwright';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { planEntry, normaliseScore, type CardRow, type EntryPlan } from '../lib/timesheets/plan';
 import type { QueueItem, UndoItem } from '../lib/timesheets/service';
@@ -49,10 +49,25 @@ const PROFILE = join(process.cwd(), '.ksis-profile', CENTRE || 'default');
  * cookies here (on this computer only, in the gitignored profile folder) and putting
  * them back at the next start is what lets a later session begin signed in.
  */
-const SIGN_IN_FILE = join(PROFILE, 'ksis-sign-in.json');
+/**
+ * Shared by every centre: one KSIS account serves both, and the bot switches centre
+ * itself, so a sign-in made for one centre's session carries over to the other's.
+ */
+const SIGN_IN_FILE = join(process.cwd(), '.ksis-profile', 'ksis-sign-in.json');
+/** Where a centre kept its sign-in before it was shared; read once if the shared file is missing. */
+const OLD_SIGN_IN_FILE = join(PROFILE, 'ksis-sign-in.json');
 
 /** KSIS keeps its sign-in tokens in the page's session storage (ksisApp.atid / .rtid), which also dies with the window. */
 let lastSession: Record<string, string> = {};
+
+function otherCentresSignIns(): string[] {
+  const root = join(process.cwd(), '.ksis-profile');
+  if (!existsSync(root)) return [];
+  return readdirSync(root)
+    .map((d) => join(root, d, 'ksis-sign-in.json'))
+    .filter((f) => existsSync(f))
+    .sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs);
+}
 
 async function rememberSignIn(ctx: BrowserContext, page?: Page) {
   try {
@@ -111,16 +126,17 @@ async function report(update: { status?: string; message?: string | null; log?: 
 
 // ─── Browser and write firewall ──────────────────────────────────────────────────
 
-const firewall = { armed: false, allowWrites: 0, writes: [] as string[], blocked: [] as string[] };
+const firewall = { armed: false, allowWrites: 0, allowCentreSwitch: 0, writes: [] as string[], blocked: [] as string[] };
 let windowClosed = false;
 
 async function openKsis(): Promise<{ browser: BrowserContext; page: Page }> {
   // A saved profile, so KSIS's own sign-in carries over from the last session.
   const ctx = await chromium.launchPersistentContext(PROFILE, { headless: false, viewport: { width: 1400, height: 900 } });
   const browser = ctx;
-  if (existsSync(SIGN_IN_FILE)) {
+  const signInFile = [SIGN_IN_FILE, OLD_SIGN_IN_FILE, ...otherCentresSignIns()].find((f) => existsSync(f));
+  if (signInFile) {
     try {
-      const saved = JSON.parse(readFileSync(SIGN_IN_FILE, 'utf8')) as {
+      const saved = JSON.parse(readFileSync(signInFile, 'utf8')) as {
         cookies: Parameters<BrowserContext['addCookies']>[0];
         session?: Record<string, string>;
       };
@@ -142,6 +158,13 @@ async function openKsis(): Promise<{ browser: BrowserContext; page: Page }> {
     const url = req.url().split('?')[0] ?? '';
     const isRead = req.method() === 'GET' || /\/api\/[^/]+\/GT[A-Z0-9]*$/i.test(url);
     if (!firewall.armed || isRead) return route.continue();
+    // Changing centre (Tools → Change Center Database) is one call that only picks which
+    // centre the session works on; it is let through once, and only while switching.
+    if (/\/api\/authentication\/LGIC$/i.test(url) && firewall.allowCentreSwitch > 0) {
+      firewall.allowCentreSwitch--;
+      firewall.writes.push(`${req.method()} ${url}`);
+      return route.continue();
+    }
     if (/del|erase|remove|purge|clear/i.test(url) || !url.includes('/api/studyplan/') || firewall.allowWrites <= 0) {
       firewall.blocked.push(`${req.method()} ${url}`);
       return route.abort();
@@ -171,27 +194,79 @@ function setDialogPolicy(page: Page, policy: 'refuse' | 'accept') {
 
 /**
  * KSIS shows which centre it is working on ("Center  MASON - WEST"). Entering one
- * centre's sheets into another centre's KSIS is the worst mistake available here, so
- * the words of KSIS's centre must all appear in the CenterLine centre's name.
+ * centre's sheets into another centre's KSIS is the worst mistake available here.
+ * Every distinctive word of the CenterLine centre's name ("Kumon of Mason West" →
+ * MASON, WEST; "Kumon of Liberty Township" → LIBERTY, TOWNSHIP) must be a word of
+ * KSIS's centre, so Mason West never passes for Mason East.
  */
-async function checkKsisCentre(page: Page) {
-  const label = await page.evaluate(() => {
+function ourWords(): string[] {
+  return CENTRE_NAME.toUpperCase()
+    .split(/[^A-Z]+/)
+    .filter((w) => w.length >= 4 && w !== 'KUMON');
+}
+function isOurCentre(label: string): boolean {
+  const theirs = new Set(label.toUpperCase().split(/[^A-Z]+/));
+  const ours = ourWords();
+  return ours.length > 0 && ours.every((w) => theirs.has(w));
+}
+
+async function readCentreLabel(page: Page): Promise<string> {
+  return page.evaluate(() => {
     const leaf = [...document.querySelectorAll('*')].find((e) => e.childElementCount === 0 && e.textContent?.trim() === 'Center');
     const box = leaf?.parentElement;
     return box ? (box as HTMLElement).innerText.replace(/^\s*Center\s*/, '').split('\n')[0]!.trim() : '';
   });
+}
+
+async function checkKsisCentre(page: Page) {
+  let label = '';
+  for (let i = 0; i < 20 && !label; i++) {
+    label = await readCentreLabel(page).catch(() => '');
+    if (!label) await page.waitForTimeout(500).catch(() => {});
+  }
   if (!label) throw new Halt('Could not read which centre KSIS is showing');
-  // Every distinctive word (4+ letters) of KSIS's centre must be in ours: "MASON - WEST"
-  // needs MASON and WEST, so it can never pass for a Mason East; "LIBERTY TWP" needs
-  // only LIBERTY, so an abbreviation does not cause a false stop.
-  const words = label.toUpperCase().split(/[^A-Z]+/).filter((w) => w.length >= 4);
-  const ours = CENTRE_NAME.toUpperCase().replace(/[^A-Z]/g, '');
-  if (!words.length || !words.every((w) => ours.includes(w))) {
-    throw new Stopped(
-      `KSIS is set to "${label}", but this is ${CENTRE_NAME}. In KSIS, switch to the right centre (Tools → Change Center Database), then start again.`,
-    );
+  if (!isOurCentre(label)) {
+    await report({ log: `KSIS is on "${label}". Switching to ${CENTRE_NAME}…` });
+    label = await switchCentre(page);
   }
   await report({ log: `KSIS centre: ${label}. Matches ${CENTRE_NAME}.` });
+}
+
+/**
+ * Tools → Change Center Database, pick the one centre whose name matches ours, OK.
+ * Stops (changing nothing) if no centre, or more than one, matches.
+ */
+async function switchCentre(page: Page): Promise<string> {
+  await page.goto(`${KSIS}/#!/home`);
+  await page.getByText('Change Center Database', { exact: true }).click({ timeout: 20_000 });
+  const rows = page.locator('.modal.in tr.k-master-row');
+  await rows.first().waitFor({ timeout: 20_000 });
+  const names = (await rows.allInnerTexts()).map((t) => t.trim());
+  const matches = names.map((n, i) => ({ n, i })).filter((x) => isOurCentre(x.n));
+  if (matches.length !== 1) {
+    await page.locator('.modal.in button[ng-click="vm.cancel()"]').click().catch(() => {});
+    throw new Stopped(
+      matches.length === 0
+        ? `This KSIS sign-in cannot open ${CENTRE_NAME} (it has: ${names.join(', ')}). Sign in to KSIS with an account for this centre.`
+        : `More than one KSIS centre looks like ${CENTRE_NAME} (${matches.map((m) => m.n).join(', ')}). Switch in KSIS by hand, then start again.`,
+    );
+  }
+  await rows.nth(matches[0]!.i).click();
+  firewall.allowCentreSwitch = 1;
+  try {
+    await page.locator('.modal.in button[ng-click="vm.ok()"]').click();
+    for (let i = 0; i < 40; i++) {
+      await page.waitForTimeout(500).catch(() => {});
+      const label = await readCentreLabel(page).catch(() => '');
+      if (label && isOurCentre(label) && (await page.locator('.modal.in').count()) === 0) {
+        await rememberSignIn(page.context(), page);
+        return label;
+      }
+    }
+  } finally {
+    firewall.allowCentreSwitch = 0;
+  }
+  throw new Halt(`Switching KSIS to ${CENTRE_NAME} did not take effect`);
 }
 
 async function waitForLogin(page: Page) {
