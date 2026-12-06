@@ -38,7 +38,6 @@ export function KsisPanel() {
   const [s, setS] = useState<Status | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [confirming, setConfirming] = useState(false);
 
   const load = useCallback(async () => {
     const res = await fetch('/api/timesheets/ksis', { cache: 'no-store' }).catch(() => null);
@@ -71,7 +70,6 @@ export function KsisPanel() {
       await load();
     } finally {
       setBusy(false);
-      setConfirming(false);
     }
   }
 
@@ -100,35 +98,14 @@ export function KsisPanel() {
               )}
             </p>
             <p className="text-muted-foreground">
-              Either button opens a separate KSIS window. The first time, sign in there; after that it stays signed in
-              until KSIS ends the session. CenterLine never sees your KSIS password. Only grades are ever changed.
+              Grades go into KSIS by themselves as soon as a scan is read or a row is fixed. A separate KSIS window opens
+              while it works; sign in there only if it asks. Only grades are ever changed. Use the button to retry.
             </p>
-            {!confirming ? (
-              <div className="flex flex-wrap gap-2">
-                <Button variant="outline" disabled={busy} onClick={() => act({ action: 'start', mode: 'check' })}>
-                  Check against KSIS (changes nothing)
-                </Button>
-                <Button disabled={busy || !s || (s.ready === 0 && s.undos === 0)} onClick={() => setConfirming(true)}>
-                  Enter into KSIS
-                </Button>
-              </div>
-            ) : (
-              <div className="space-y-2 rounded-md border border-amber-300 bg-amber-50 p-3">
-                <p>
-                  This will type grades into KSIS for the {s?.ready ?? 0} ready {s?.ready === 1 ? 'row' : 'rows'}
-                  {s?.undos ? ` and undo ${s.undos} earlier ${s.undos === 1 ? 'entry' : 'entries'}` : ''}, and keep the
-                  window open to enter rows as you finish reviewing them. Every change is recorded and can be undone.
-                </p>
-                <div className="flex gap-2">
-                  <Button disabled={busy} onClick={() => act({ action: 'start', mode: 'enter' })}>
-                    Yes, enter grades
-                  </Button>
-                  <Button variant="ghost" onClick={() => setConfirming(false)}>
-                    Cancel
-                  </Button>
-                </div>
-              </div>
-            )}
+            <div className="flex flex-wrap gap-2">
+              <Button disabled={busy || !s} onClick={() => act({ action: 'start', mode: 'enter' })}>
+                Enter into KSIS
+              </Button>
+            </div>
           </>
         )}
 

@@ -869,7 +869,132 @@ async function session() {
   }
 }
 
-session()
+/**
+ * Read-only experiment: how can *** be put in only some boxes of a packet? Opens one
+ * student's card, tries ways of doing it, prints what the grade boxes show after each,
+ * and leaves WITHOUT saving (the firewall also blocks any save). Run by hand:
+ *   node node_modules/tsx/dist/cli.mjs scripts/ksis-bot.ts probe "<KSIS name>" <M|R> <YYYY-MM-DD>
+ */
+async function probe(name: string, subject: 'M' | 'R', date: string) {
+  const { browser, page } = await openKsis();
+  try {
+    for (let i = 0; i < 20 && !(await page.getByText('Enter ReportB', { exact: true }).isVisible().catch(() => false)); i++) await page.waitForTimeout(1000);
+    firewall.armed = true;
+    await page.goto(`${KSIS}/#!/reportbeditgrid`);
+    const cd = subject === 'M' ? '010' : '022';
+    let who: { studentGuid: string; classId: string } | null = null;
+    for (let i = 0; i < 40 && !who; i++) {
+      await page.waitForTimeout(500);
+      who = await page.evaluate(
+        ({ name, cd }) => {
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          const s = [...document.querySelectorAll('.ng-scope')].map((e) => (window as any).angular.element(e).scope()).find((x: any) => x?.vm?.rbeData?.data);
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          const r = s?.vm.rbeData.data.find((x: any) => x.studentName === name && x.subject?.subjectCd === cd);
+          return r ? { studentGuid: r.studentGuid, classId: String(r.classId) } : null;
+        },
+        { name, cd },
+      );
+      if (!who && i % 8 === 7) await page.locator('.pagination li a', { hasText: '›' }).first().click().catch(() => {});
+    }
+    if (!who) throw new Error(`${name} not found in Report B`);
+    const item = { ...who, studentName: name, subject };
+    const open = async () => {
+      let raw = await openCard(page, item);
+      if (!toCard(raw).some((r) => r.date === date)) raw = (await showDate(page, date)) ?? raw;
+      const row = toCard(raw).find((r) => r.date === date);
+      if (!row || row.from == null) throw new Error(`no packet on ${date}`);
+      return row;
+    };
+    const boxes = async (r: number) => (await Promise.all(Array.from({ length: 10 }, (_, i) => cellValue(page, r, COL.score1 + i)))).map((v) => v || '·').join(' ');
+    const col = (sheet: number) => COL.score1 + ((sheet - 1) % 10);
+
+    // A: select two boxes (click, shift-click), then ***.
+    let row = await open();
+    console.log(`PROBE packet ${row.level} ${row.from}–${row.to} on ${date}; boxes before: ${await boxes(row.row)}`);
+    await selectCell(page, row.row, col(row.from!));
+    const at = await page.evaluate(
+      ({ r, c }) => {
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        const GC = (window as any).GC;
+        const host = document.getElementById('scList')!;
+        const rect = GC.Spread.Sheets.findControl(host).getActiveSheet().getCellRect(r, c);
+        const b = host.getBoundingClientRect();
+        return { x: b.left + rect.x + rect.width / 2, y: b.top + rect.y + rect.height / 2 };
+      },
+      { r: row.row, c: col(row.from! + 1) },
+    );
+    await page.keyboard.down('Shift');
+    await page.mouse.click(at.x, at.y);
+    await page.keyboard.up('Shift');
+    await (await scoreButton(page, '***')).click();
+    await page.waitForTimeout(400);
+    console.log(`PROBE A (select ${row.from}–${row.from! + 1}, then ***): ${await boxes(row.row)}`);
+    await leaveWithoutSaving(page);
+
+    // B: *** fills the packet; then Delete / Backspace on one box.
+    row = await open();
+    await selectCell(page, row.row, col(row.from!));
+    await (await scoreButton(page, '***')).click();
+    await page.waitForTimeout(400);
+    console.log(`PROBE B1 (*** on first box): ${await boxes(row.row)}`);
+    await selectCell(page, row.row, col(row.to!));
+    await page.keyboard.press('Delete');
+    await page.waitForTimeout(400);
+    console.log(`PROBE B2 (Delete on last box): ${await boxes(row.row)}`);
+    await page.keyboard.press('Backspace');
+    await page.waitForTimeout(400);
+    console.log(`PROBE B3 (Backspace on last box): ${await boxes(row.row)}`);
+    await leaveWithoutSaving(page);
+
+    // D: the Time pad's CLR on one score box. E: *** again on a filled box (a toggle?).
+    row = await open();
+    await selectCell(page, row.row, col(row.from!));
+    await (await scoreButton(page, '***')).click();
+    await page.waitForTimeout(400);
+    await selectCell(page, row.row, col(row.to!));
+    const clr = await page.evaluate(() => {
+      const b = [...document.querySelectorAll('button')].find((x) => x.textContent?.trim() === 'CLR' && (x as HTMLElement).offsetParent);
+      if (!b) return false;
+      b.setAttribute('data-ksis-probe', 'clr');
+      return true;
+    });
+    if (clr) {
+      await page.locator('[data-ksis-probe="clr"]').click();
+      await page.waitForTimeout(400);
+    }
+    console.log(`PROBE D (CLR on last box): ${await boxes(row.row)}`);
+    await selectCell(page, row.row, col(row.to!));
+    await (await scoreButton(page, '***')).click();
+    await page.waitForTimeout(400);
+    console.log(`PROBE E (*** again on last box): ${await boxes(row.row)}`);
+    await leaveWithoutSaving(page);
+
+    // C: does the 0 button or the score pad's empty button blank one box?
+    row = await open();
+    const padTexts = await page.evaluate(() => {
+      const label = [...document.querySelectorAll('*')].find((e) => e.childElementCount === 0 && e.textContent?.trim() === 'Worksheet Score');
+      let box: Element | null | undefined = label;
+      for (let i = 0; i < 6 && box; i++, box = box.parentElement) {
+        const b = [...box.querySelectorAll('button')];
+        if (b.length >= 5) return b.map((x) => x.textContent?.trim() ?? '');
+      }
+      return [];
+    });
+    console.log(`PROBE score pad buttons: ${JSON.stringify(padTexts)}`);
+    await leaveWithoutSaving(page);
+    console.log(`PROBE firewall: writes ${JSON.stringify(firewall.writes)} blocked ${JSON.stringify(firewall.blocked)}`);
+  } finally {
+    await rememberSignIn(browser, page);
+    await browser.close().catch(() => {});
+  }
+}
+
+if (process.argv[2] === 'probe') {
+  probe(process.argv[3] ?? '', (process.argv[4] as 'M' | 'R') ?? 'R', process.argv[5] ?? '')
+    .catch((e) => console.error('PROBE failed:', e))
+    .finally(() => process.exit(0));
+} else session()
   .catch(async (err) => {
     console.error(err);
     await report({ status: 'failed', message: (err as Error).message }).catch(() => {});

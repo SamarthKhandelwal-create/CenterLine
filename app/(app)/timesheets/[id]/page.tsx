@@ -16,13 +16,13 @@ const SECTIONS: { status: string; title: string; blurb: string }[] = [
   {
     status: 'needs_review',
     title: 'Needs you',
-    blurb: 'Students in KSIS whose row has a problem. Each says why. Write a note, use Fix, or press Ignore — a fixed row is entered automatically while a KSIS session is open.',
+    blurb: 'Students in KSIS whose row has a problem. Each says why. Write a note, use Fix, or press Ignore — a fixed row goes into KSIS by itself.',
   },
   { status: 'unmatched', title: 'Not in KSIS', blurb: 'Students who are not in KSIS. Listed only — nothing to do, and never entered. If one is really a misspelled KSIS student, write a note or use Fix.' },
   {
     status: 'ready',
-    title: 'Ready for KSIS',
-    blurb: 'Readable and placed. Each is checked against the packet KSIS planned for the day before any grade is typed; rows marked "KSIS will confirm" go in only if the score card settles who it is.',
+    title: 'Going into KSIS',
+    blurb: 'Readable and placed, and being typed into KSIS now. Each is checked against the packet KSIS planned for the day first; rows marked “KSIS will confirm” go in only if the score card settles who it is.',
   },
   { status: 'entered', title: 'Entered in KSIS', blurb: '' },
   { status: 'already_entered', title: 'Already in KSIS', blurb: 'KSIS already had exactly these grades; nothing was typed.' },

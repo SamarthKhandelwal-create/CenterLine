@@ -76,8 +76,9 @@ export default async function TimesheetsPage() {
       {!roster?.n && (
         <Card className="border-amber-300 bg-amber-50">
           <CardContent className="pt-6 text-sm">
-            CenterLine has not read your KSIS student list yet, so it cannot match names. Press{' '}
-            <strong>Check against KSIS</strong> below once and sign in — it reads the list and changes nothing.
+            CenterLine has not read this centre&apos;s KSIS student list yet. Upload a scan (or press{' '}
+            <strong>Enter into KSIS</strong> below) and sign in to KSIS in the window that opens — it reads the list
+            first, then enters the grades.
           </CardContent>
         </Card>
       )}

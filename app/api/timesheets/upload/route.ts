@@ -6,6 +6,7 @@ import { requireInstructor } from '@/lib/auth/current-user';
 import { localDateString } from '@/lib/time/centre-time';
 import { timesheetModel } from '@/lib/timesheets/extract';
 import { parseWrittenDate, processUpload } from '@/lib/timesheets/service';
+import { autoEnter } from '@/lib/ksis/auto';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -55,5 +56,7 @@ export async function POST(request: Request) {
       await db.update(timesheetUpload).set({ classDate: [...dates][0]! }).where(eq(timesheetUpload.id, upload.id));
     }
   }
+  // Straight into KSIS: no check step, no button.
+  await autoEnter(centre, user.name);
   return NextResponse.json({ id: upload.id });
 }

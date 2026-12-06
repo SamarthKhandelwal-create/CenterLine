@@ -5,6 +5,7 @@ import { and, eq } from 'drizzle-orm';
 import { db } from '@/db';
 import { ksisAlias, timesheetUpload } from '@/db/schema';
 import { requireInstructor } from '@/lib/auth/current-user';
+import { autoEnter } from '@/lib/ksis/auto';
 import { applyNote, cancelUndo, editRow, requestUndo, revertRow, saveNonStudents, setIgnored, type RowEdit } from '@/lib/timesheets/service';
 
 // Every action here re-checks that the caller is the centre's instructor, on the
@@ -25,6 +26,8 @@ async function run(uploadId: string, fn: (centreId: string, actor: string) => Pr
   } catch (err) {
     return { error: (err as Error).message };
   }
+  // A fixed row goes in without anyone pressing anything.
+  await autoEnter(centre, user.name);
   revalidatePath(`/timesheets/${uploadId}`);
   revalidatePath('/timesheets');
   return {};
@@ -55,6 +58,7 @@ export async function noteRow(uploadId: string, rowId: string, note: string): Pr
   if (!note.trim()) return { error: 'Write what is right about this row.' };
   try {
     const done = await applyNote(centre.id, rowId, note.trim(), user.name);
+    await autoEnter(centre, user.name);
     revalidatePath(`/timesheets/${uploadId}`);
     return { done };
   } catch (err) {

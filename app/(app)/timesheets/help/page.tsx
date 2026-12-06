@@ -54,28 +54,15 @@ export default async function TimesheetsHelpPage() {
             going in automatically, how many need you, and how many students are not in KSIS.
           </li>
           <li>
-            Press <strong>Enter into KSIS</strong>, then <strong>Yes, enter grades</strong>. A separate browser window
-            opens on KSIS. The first time, <strong>sign in to KSIS there</strong>; after that it stays signed in until
-            KSIS ends the session (after a while, or if you sign in to KSIS somewhere else). CenterLine never sees or
-            stores your KSIS password.
+            That&apos;s it: the grades go into KSIS by themselves. A separate KSIS window opens while it works — leave it
+            alone. The first time (or if KSIS has signed you out), <strong>sign in to KSIS in that window</strong>; it then
+            stays signed in. CenterLine never sees or stores your KSIS password.
           </li>
           <li>
-            Watch the KSIS box on the CenterLine page: each student appears as their grades go in. Rows CenterLine
-            cannot place are moved to <strong>Needs you</strong>.
-          </li>
-          <li>
-            While the KSIS window is still open, work through <strong>Needs you</strong> (see section 4). Each row you fix
-            is entered within a few seconds. Rows you do not want entered, press <strong>Ignore</strong>.
-          </li>
-          <li>
-            When you are done, close the KSIS window or press <strong>Stop</strong>. It also closes itself after 30
-            minutes with nothing to do.
+            Watch the KSIS box on the page: each student appears as their grades go in. Work through{' '}
+            <strong>Needs you</strong> (see section 4) — each row you fix goes into KSIS within seconds.
           </li>
         </ol>
-        <Tip>
-          Not sure yet? Press <strong>Check against KSIS (changes nothing)</strong> instead. It does everything except
-          type: each row shows exactly what would be entered, and anything KSIS disagrees with moves to Needs you.
-        </Tip>
       </Section>
 
       <Section id="what-happens" title="3. What CenterLine decides on its own">

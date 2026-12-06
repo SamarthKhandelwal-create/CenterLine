@@ -1,0 +1,33 @@
+import 'server-only';
+import { headers } from 'next/headers';
+import { and, count, eq } from 'drizzle-orm';
+import { db } from '@/db';
+import { ksisStudent, timesheetRow } from '@/db/schema';
+import { currentJob, isLive, startSession } from './jobs';
+
+/**
+ * Rows go into KSIS on their own: whenever a scan has been read or a row fixed, and
+ * there are ready rows but no KSIS session open, one is started. The KSIS sign-in is
+ * remembered, so nobody has to press anything. Never throws — the page still works if
+ * KSIS cannot start (for instance the other centre's session is open).
+ */
+export async function autoEnter(centre: { id: string; name: string }, startedBy: string): Promise<void> {
+  try {
+    if (!process.env.KSIS_BOT_SECRET) return;
+    const [ready] = await db
+      .select({ n: count() })
+      .from(timesheetRow)
+      .where(and(eq(timesheetRow.centreId, centre.id), eq(timesheetRow.status, 'ready')));
+    // A centre with no KSIS student list yet also needs a session: it reads the list
+    // first, which is what makes its rows ready at all.
+    const [known] = await db.select({ n: count() }).from(ksisStudent).where(eq(ksisStudent.centreId, centre.id));
+    if (!ready?.n && known?.n) return;
+    const job = await currentJob(centre.id);
+    if (job && isLive(job)) return;
+    const h = await headers();
+    const origin = process.env.APP_URL || `${h.get('x-forwarded-proto') ?? 'http'}://${h.get('host') ?? 'localhost:3000'}`;
+    await startSession(centre.id, centre.name, startedBy, 'enter', origin);
+  } catch {
+    // Starting KSIS is a convenience here; the instructor can press Enter into KSIS.
+  }
+}
