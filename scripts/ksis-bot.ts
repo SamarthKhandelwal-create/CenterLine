@@ -51,11 +51,24 @@ const PROFILE = join(process.cwd(), '.ksis-profile', CENTRE || 'default');
  */
 const SIGN_IN_FILE = join(PROFILE, 'ksis-sign-in.json');
 
-async function rememberSignIn(ctx: BrowserContext) {
+/** KSIS keeps its sign-in tokens in the page's session storage (ksisApp.atid / .rtid), which also dies with the window. */
+let lastSession: Record<string, string> = {};
+
+async function rememberSignIn(ctx: BrowserContext, page?: Page) {
   try {
     mkdirSync(PROFILE, { recursive: true });
+    if (page && !page.isClosed()) {
+      const items = await page
+        .evaluate(() => (location.hostname.endsWith('kumon.com') ? Object.fromEntries(Object.entries(sessionStorage)) : {}))
+        .catch(() => ({}) as Record<string, string>);
+      if (Object.keys(items).length) lastSession = items;
+    }
     const state = await ctx.storageState();
-    writeFileSync(SIGN_IN_FILE, JSON.stringify({ cookies: state.cookies.filter((c) => c.domain.includes('kumon.com')) }), { mode: 0o600 });
+    writeFileSync(
+      SIGN_IN_FILE,
+      JSON.stringify({ cookies: state.cookies.filter((c) => c.domain.includes('kumon.com')), session: lastSession }),
+      { mode: 0o600 },
+    );
   } catch {
     // Not remembering only means signing in again next time.
   }
@@ -107,8 +120,19 @@ async function openKsis(): Promise<{ browser: BrowserContext; page: Page }> {
   const browser = ctx;
   if (existsSync(SIGN_IN_FILE)) {
     try {
-      const saved = JSON.parse(readFileSync(SIGN_IN_FILE, 'utf8')) as { cookies: Parameters<BrowserContext['addCookies']>[0] };
+      const saved = JSON.parse(readFileSync(SIGN_IN_FILE, 'utf8')) as {
+        cookies: Parameters<BrowserContext['addCookies']>[0];
+        session?: Record<string, string>;
+      };
       if (saved.cookies?.length) await ctx.addCookies(saved.cookies);
+      if (saved.session && Object.keys(saved.session).length) {
+        lastSession = saved.session;
+        // Put the tokens back before KSIS's own code runs, on KSIS pages only.
+        await ctx.addInitScript((items: Record<string, string>) => {
+          if (!location.hostname.endsWith('kumon.com')) return;
+          for (const [k, v] of Object.entries(items)) if (sessionStorage.getItem(k) == null) sessionStorage.setItem(k, v);
+        }, saved.session);
+      }
     } catch {
       // A damaged file just means signing in again.
     }
@@ -139,7 +163,7 @@ function setDialogPolicy(page: Page, policy: 'refuse' | 'accept') {
   page.removeAllListeners('dialog');
   page.on('dialog', (d) => {
     console.log(`KSIS said: "${d.message()}"`);
-    void (d.type() === 'alert' || policy === 'accept' ? d.accept() : d.dismiss());
+    void (d.type() === 'alert' || policy === 'accept' ? d.accept() : d.dismiss()).catch(() => {});
   });
 }
 
@@ -173,6 +197,7 @@ async function waitForLogin(page: Page) {
   for (let i = 0; i < 10; i++) {
     if (await page.getByText('Enter ReportB', { exact: true }).isVisible().catch(() => false)) {
       firewall.armed = true;
+      await rememberSignIn(page.context(), page);
       await report({ log: 'Already signed in to KSIS from last time.' });
       return;
     }
@@ -189,7 +214,7 @@ async function waitForLogin(page: Page) {
     const ok = await page.getByText('Enter ReportB', { exact: true }).isVisible().catch(() => false);
     if (ok) {
       firewall.armed = true;
-      await rememberSignIn(page.context());
+      await rememberSignIn(page.context(), page);
       return;
     }
     if (await report({})) throw new Stopped('Stopped before signing in.');
@@ -313,20 +338,20 @@ function toCard(raw: RawCard): CardRow[] {
 async function openCard(page: Page, who: { studentGuid: string; classId: string; studentName: string; subject: 'M' | 'R' }): Promise<RawCard> {
   await page.goto(`${KSIS}/#!/home`);
   await page.goto(`${KSIS}/#!/scorecardentry/${who.studentGuid}/${who.classId}`);
+  // The wrong card is the worst mistake available; KSIS must agree on who and what.
+  // Wait for it: after leaving an unsaved card the previous student's card can still be
+  // on screen for a moment.
+  const subjectName = who.subject === 'M' ? 'Math' : 'Reading';
+  const names = who.studentName.split(/\s+/).filter(Boolean);
+  const isRight = (t: string) => t.includes(subjectName) && names.every((n) => t.toLowerCase().includes(n.toLowerCase()));
   let raw: RawCard | null = null;
   for (let i = 0; i < 60; i++) {
     await page.waitForTimeout(500);
     raw = await readRawCard(page).catch(() => null);
-    if (raw && raw.title && toCard(raw).length > 0) break;
+    if (raw && raw.title && isRight(raw.title) && toCard(raw).length > 0) return raw;
   }
   if (!raw || !raw.title) throw new Halt(`${who.studentName}'s score card did not load`);
-  // The wrong card is the worst mistake available; KSIS must agree on who and what.
-  const subjectName = who.subject === 'M' ? 'Math' : 'Reading';
-  const names = who.studentName.split(/\s+/).filter(Boolean);
-  if (!raw.title.includes(subjectName) || !names.every((n) => raw!.title.toLowerCase().includes(n.toLowerCase()))) {
-    throw new Halt(`Opened "${raw.title}" but expected ${subjectName} for ${who.studentName}`);
-  }
-  return raw;
+  throw new Halt(`Opened "${raw.title}" but expected ${subjectName} for ${who.studentName}`);
 }
 
 /**
@@ -619,25 +644,79 @@ async function handleRow(page: Page, original: QueueItem): Promise<'written' | '
     return 'checked';
   }
 
-  backupFile('before', item, before);
-  for (const cell of plan.cells) {
-    await selectCell(page, plan.row, scoreCol(cell.col));
-    await (await scoreButton(page, BUTTON_TEXT[cell.value]!)).click();
-    await page.waitForTimeout(150);
-    // Each grade must land in its own box before the next is typed.
-    const got = normaliseScore(await cellValue(page, plan.row, scoreCol(cell.col)));
-    if (got !== cell.value) {
-      await leaveWithoutSaving(page);
-      throw new Halt(`${who}: not saved — sheet column ${cell.col} shows "${got ?? ''}" after pressing ${BUTTON_TEXT[cell.value]}`);
+  // KSIS's *** fills the whole packet and its Clear empties the whole row, so a packet
+  // with *** where only some sheets were marked cannot be typed. Say so, touch nothing.
+  {
+    const packet = plan.to - plan.from + 1;
+    if (plan.cells.some((c) => c.value === '***') && plan.cells.length < packet) {
+      const why = `KSIS's *** button fills all ${packet} sheets of the packet (${plan.from}–${plan.to}), but only ${plan.cells.length} were marked — enter this one by hand in KSIS`;
+      await api('/api/ksis/result', { centreId: CENTRE, rowId: item.rowId, mode, plan: { kind: 'review', reason: why }, confirmed });
+      await report({ log: `${who}: sent to you — ${why}` });
+      return 'held';
     }
+  }
+  backupFile('before', item, before);
+  const before0 = before;
+  // Typing problems are caught before anything is saved: leave the card unsaved, send
+  // this row to the instructor, and carry on with the others.
+  const rowScores = async () =>
+    (await Promise.all(Array.from({ length: 10 }, (_, i) => cellValue(page, plan.row, COL.score1 + i)))).map((v) => v || '·').join(' ');
+  const steps: string[] = [];
+  const giveUp = async (why: string): Promise<'held'> => {
+    const detail = `${why}. Boxes 1–10 now: ${await rowScores()}. Steps: ${steps.join('; ')}`;
+    await leaveWithoutSaving(page);
+    await api('/api/ksis/result', { centreId: CENTRE, rowId: item.rowId, mode, plan, error: `could not type the grades cleanly, so nothing was saved (${why})`, confirmed });
+    await report({ log: `${who}: not saved, sent to you — ${detail}` });
+    return 'held';
+  };
+  // KSIS's *** button fills the whole planned packet at once. So: *** first (if any
+  // sheet was all correct), then the other grades on top, then clear any box of the
+  // packet the student did not do. Every box is checked as it is set.
+  const press = async (col: number, value: string) => {
+    await selectCell(page, plan.row, scoreCol(col));
+    await (await scoreButton(page, BUTTON_TEXT[value]!)).click();
+    await page.waitForTimeout(250);
+    steps.push(`box ${col} ← ${BUTTON_TEXT[value]}: ${await rowScores()}`);
+  };
+  const want = new Map(plan.cells.map((c) => [c.col, c.value as string]));
+  const packetCols: number[] = [];
+  for (let sheet = plan.from; sheet <= plan.to; sheet++) packetCols.push(((sheet - 1) % 10) + 1);
+  const firstStar = plan.cells.find((c) => c.value === '***');
+  if (firstStar) {
+    await press(firstStar.col, '***');
+    for (const col of packetCols) {
+      const v = normaliseScore(await cellValue(page, plan.row, scoreCol(col)));
+      const before = normaliseScore(toCard(before0).find((r) => r.row === plan.row)?.scores[col - 1]);
+      // Boxes outside this row's grades must be as they were, or empty, before we clear them.
+      if (!want.has(col) && v !== '***' && v !== (before ?? null)) return giveUp(`box ${col} shows "${v ?? ''}" after pressing ***`);
+    }
+  }
+  for (const cell of plan.cells) {
+    if (cell.value === '***' && firstStar) continue;
+    await press(cell.col, cell.value);
+  }
+  // (With a full packet there is nothing for *** to over-fill; this only runs if KSIS
+  // filled a box it should not have, and then the checks below send the row to the instructor.)
+  if (firstStar && plan.cells.length < packetCols.length) {
+    for (const col of packetCols) {
+      if (want.has(col)) continue;
+      const v = normaliseScore(await cellValue(page, plan.row, scoreCol(col)));
+      const was = normaliseScore(toCard(before0).find((r) => r.row === plan.row)?.scores[col - 1]);
+      if (v === was) continue;
+      await selectCell(page, plan.row, scoreCol(col));
+      await toolbarButton(page, 'Clear').click({ timeout: 10_000 });
+      await page.waitForTimeout(300);
+      steps.push(`box ${col} ← Clear: ${await rowScores()}`);
+    }
+  }
+  for (const cell of plan.cells) {
+    const got = normaliseScore(await cellValue(page, plan.row, scoreCol(cell.col)));
+    if (got !== cell.value) return giveUp(`box ${cell.col} shows "${got ?? ''}" but should be "${cell.value}"`);
   }
   const expected = new Map(plan.cells.map((c) => [scoreCol(c.col), c.value as string]));
   const typed = await readRawCard(page);
   const problem = onlyThese(before, typed, plan.date, expected);
-  if (problem) {
-    await leaveWithoutSaving(page);
-    throw new Halt(`${who}: not saved — ${problem}`);
-  }
+  if (problem) return giveUp(problem);
 
   await save(page);
   const after = await reopen(plan.date);
@@ -785,7 +864,7 @@ async function session() {
     }
     if (firewall.blocked.length) await report({ log: `Blocked ${firewall.blocked.length} KSIS write attempt(s).` }).catch(() => {});
   } finally {
-    await rememberSignIn(browser);
+    await rememberSignIn(browser, page);
     await browser.close().catch(() => {});
   }
 }
