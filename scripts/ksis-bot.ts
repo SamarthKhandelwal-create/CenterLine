@@ -449,8 +449,8 @@ async function showDate(page: Page, date: string): Promise<RawCard | null> {
     // Set both ends together through the date pickers themselves: typing one box at a
     // time leaves an in-between range (new start, old end) that KSIS can reject as
     // longer than 2 months, and then the card never shows the date.
-    const startText = at(-30);
-    const endText = at(25);
+    const startText = at(-28);
+    const endText = at(24);
     const set = await page
       .evaluate(
         ([s, e]) => {
@@ -464,12 +464,32 @@ async function showDate(page: Page, date: string): Promise<RawCard | null> {
             const [m, d, y] = t.split('/').map(Number);
             return new Date(y!, m! - 1, d!);
           };
-          // Start first and let KSIS react (it moves the end to start + 2 months),
-          // then the end, so KSIS's adjustment does not overwrite it.
-          sp.value(toDate(s));
-          sp.trigger('change');
-          ep.value(toDate(e));
-          ep.trigger('change');
+          // Walk to the target one end at a time so that every in-between range is
+          // itself one KSIS accepts (start before end, at most ~2 months): KSIS checks
+          // each change as it happens, and a rejected step leaves the old range.
+          const DAY = 86_400_000;
+          const LIMIT = 55 * DAY;
+          const day = (x: Date | null) => (x ? new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime() : NaN);
+          const want = { s: day(toDate(s)), e: day(toDate(e)) };
+          const put = (p: Picker, t: number) => {
+            p.value(new Date(t));
+            p.trigger('change');
+          };
+          for (let i = 0; i < 12; i++) {
+            const S = day(sp.value());
+            const E = day(ep.value());
+            if (S === want.s && E === want.e) return true;
+            if (Number.isNaN(S) || Number.isNaN(E)) {
+              put(sp, want.s);
+              put(ep, want.e);
+              continue;
+            }
+            if (S > want.s && Math.max(want.s, E - LIMIT) < S) put(sp, Math.max(want.s, E - LIMIT));
+            else if (E > want.e) put(ep, Math.max(want.e, S));
+            else if (E < want.e) put(ep, Math.min(want.e, S + LIMIT));
+            else if (S < want.s) put(sp, Math.min(want.s, E));
+            else if (S > want.s) put(ep, S); // squeeze the end in so the start can move on
+          }
           return true;
         },
         [startText, endText] as const,
@@ -714,13 +734,19 @@ async function confirmFromShortlist(
   // some other date (too far from the sheet to be sure) is real work with a misread
   // sheet or date: the instructor decides, it is never dropped quietly.
   const plannedElsewhere = reasons.some((r) => /is planned for/.test(r));
+  // The card has the written level planned ("KSIS planned C 145–147 …, no nearby day has
+  // C 41"): this is that student with a misread sheet number, never someone outside KSIS.
+  const sameLevelPlanned = reasons.some((r) => {
+    const m = r.match(/KSIS planned (\S+) \S+ for .*no nearby day has (\S+) /);
+    return !!m && m[1] === m[2];
+  });
   const resolution = !allNoMatch
     ? undefined
     : list.every((e) => e.trustSheetNumber)
       ? plannedElsewhere
         ? undefined
         : 'practice'
-      : looseNamesOnly
+      : looseNamesOnly && !plannedElsewhere && !sameLevelPlanned
         ? 'not_in_ksis'
         : undefined;
   return { reason: list.length === 1 ? (reasons[0] ?? 'KSIS did not confirm the student') : `KSIS did not confirm any of ${item.studentName}: ${reasons.join('; ')}`, resolution };
@@ -755,10 +781,18 @@ async function handleRow(page: Page, original: QueueItem): Promise<'written' | '
     }
   }
   // Reading the card again must show the same window, or the comparison means nothing.
+  // After a save the card's window of dates can move; try a few times to bring the day
+  // back into view before concluding the save cannot be checked.
   const reopen = async (date: string) => {
-    const raw = await openCard(page, item);
-    if (!widened && toCard(raw).some((r) => r.date === date)) return raw;
-    return (await showDate(page, date)) ?? raw;
+    let raw = await openCard(page, item);
+    for (let attempt = 0; attempt < 3; attempt++) {
+      if ((attempt > 0 || !widened) && toCard(raw).some((r) => r.date === date)) return raw;
+      raw = (await showDate(page, date)) ?? raw;
+      if (toCard(raw).some((r) => r.date === date)) return raw;
+      await page.waitForTimeout(1500);
+      raw = await openCard(page, item);
+    }
+    return raw;
   };
 
   if (plan.kind === 'review') {

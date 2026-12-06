@@ -207,7 +207,10 @@ function explainNoMatch(card: CardRow[], input: EntryInput): EntryPlan {
   if (midSet) return { kind: 'review', reason: `The sheet says ${label(midSet)}, which starts partway through the ${t.level} ${t.from}–${t.to} packet KSIS planned for ${fmt(date)}`, noMatch: true };
   return {
     kind: 'review',
-    reason: `KSIS planned ${t.level || '—'} ${t.from ?? '?'}–${t.to ?? '?'} for ${fmt(date)}, and no nearby day has ${input.levelSheets.map(label).join(' or ')}`,
+    reason:
+      t.from == null
+        ? `KSIS has ${t.level ? `"${t.level}"` : 'nothing planned'} on ${fmt(date)}, and no nearby day has ${input.levelSheets.map(label).join(' or ')}`
+        : `KSIS planned ${t.level || '—'} ${t.from}–${t.to ?? '?'} for ${fmt(date)}, and no nearby day has ${input.levelSheets.map(label).join(' or ')}`,
     noMatch: true,
   };
 }
