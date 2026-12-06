@@ -30,6 +30,8 @@ const PUBLIC = [
   '/api/auth',
   '/api/cron',
   '/api/webhooks',
+  // The KSIS bot authenticates with a bearer secret, checked in each route.
+  '/api/ksis',
 ];
 
 export async function middleware(req: NextRequest) {

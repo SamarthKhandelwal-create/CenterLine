@@ -1,0 +1,789 @@
+import 'server-only';
+import { and, asc, desc, eq, inArray, max } from 'drizzle-orm';
+import { db } from '@/db';
+import {
+  ksisAlias,
+  ksisChange,
+  ksisStudent,
+  timesheetRow,
+  timesheetRowVersion,
+  timesheetUnmatched,
+  timesheetUpload,
+} from '@/db/schema';
+import type { TimesheetRow } from '@/db/schema';
+import { alignReadings } from './align';
+import { classifyRow, flagDuplicates, type Aliases, type RowFields, type ShortlistEntry } from './classify';
+import { extractPage, splitPdf, timesheetCheckModel, timesheetModel, type ExtractedPage, type ExtractedRow } from './extract';
+import { nameSimilarity, normaliseName, type RosterStudent } from './match';
+import { parseLevelSheet, parseMarks, percentReadings, type Subject } from './notation';
+import type { EntryInput, EntryPlan } from './plan';
+
+/** Pages read at once. Enough to finish a day's scan in one page's time, no more. */
+const CONCURRENCY = 4;
+
+type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
+type Exec = typeof db | Tx;
+
+// ─── Lookups ─────────────────────────────────────────────────────────────────────
+
+export async function loadRoster(centreId: string): Promise<RosterStudent[]> {
+  const rows = await db.select().from(ksisStudent).where(eq(ksisStudent.centreId, centreId));
+  return rows.map((r) => ({ studentGuid: r.studentGuid, studentId: r.studentId, name: r.name, subjects: r.subjects as RosterStudent['subjects'] }));
+}
+
+export async function loadAliases(centreId: string): Promise<Aliases> {
+  const rows = await db.select({ written: ksisAlias.written, guid: ksisAlias.studentGuid }).from(ksisAlias).where(eq(ksisAlias.centreId, centreId));
+  return new Map(rows.map((r) => [r.written, r.guid]));
+}
+
+/** "12/2/26" -> "2026-12-02". Null when it is not a date. */
+export function parseWrittenDate(s: string, fallbackYear: number): string | null {
+  const m = /^\s*(\d{1,2})\s*[/.-]\s*(\d{1,2})(?:\s*[/.-]\s*(\d{2,4}))?\s*$/.exec(s);
+  if (!m) return null;
+  const month = Number(m[1]);
+  const day = Number(m[2]);
+  let year = m[3] ? Number(m[3]) : fallbackYear;
+  if (year < 100) year += 2000;
+  if (month < 1 || month > 12 || day < 1 || day > 31) return null;
+  return `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+}
+
+export function fieldsOf(row: Pick<TimesheetRow, 'raw' | 'levelSheet' | 'marks' | 'subject' | 'allPerfect'>): RowFields {
+  const raw = row.raw as ExtractedRow;
+  return {
+    name: raw.name,
+    subject: row.subject ?? raw.subject,
+    levelSheet: row.levelSheet ?? raw.levelSheet,
+    marks: row.marks ?? raw.marks,
+    allPerfect: row.allPerfect,
+    unclear: raw.unclear,
+    levelSheetCorrected: raw.levelSheetCorrected,
+    struckThrough: raw.nameStruckThrough ?? false,
+  };
+}
+
+/**
+ * The second reading of a row, with the instructor's corrections laid over it: once a
+ * person has typed the marks, a machine's other opinion of them no longer counts.
+ */
+export function secondFieldsOf(row: Pick<TimesheetRow, 'secondRead' | 'levelSheet' | 'marks' | 'subject' | 'allPerfect'>): RowFields | null {
+  const b = row.secondRead as ExtractedRow | null;
+  if (!b) return null;
+  return {
+    name: b.name,
+    subject: row.subject ?? b.subject,
+    levelSheet: row.levelSheet ?? b.levelSheet,
+    marks: row.marks ?? b.marks,
+    allPerfect: row.marks != null ? row.allPerfect : b.marksIsSingleLine,
+    unclear: b.unclear,
+    levelSheetCorrected: b.levelSheetCorrected,
+    struckThrough: b.nameStruckThrough ?? false,
+  };
+}
+
+// ─── Version history ─────────────────────────────────────────────────────────────
+
+export type RowSnapshot = {
+  status: string;
+  chosenGuid: string | null;
+  studentGuid: string | null;
+  studentName: string | null;
+  subject: string | null;
+  levelSheet: string;
+  marks: string;
+  allPerfect: boolean;
+  targetDate: string | null;
+  allowPartial: boolean;
+  issues: string[];
+  warnings: string[];
+};
+
+export function snapshotOf(row: TimesheetRow): RowSnapshot {
+  const f = fieldsOf(row);
+  return {
+    status: row.status,
+    chosenGuid: row.chosenGuid,
+    studentGuid: row.studentGuid,
+    studentName: row.studentName,
+    subject: row.subject,
+    levelSheet: f.levelSheet,
+    marks: f.marks,
+    allPerfect: row.allPerfect,
+    targetDate: row.targetDate,
+    allowPartial: row.allowPartial,
+    issues: row.issues as string[],
+    warnings: row.warnings as string[],
+  };
+}
+
+async function addVersion(ex: Exec, row: TimesheetRow, action: string, summary: string, actor: string) {
+  const [last] = await ex.select({ v: max(timesheetRowVersion.version) }).from(timesheetRowVersion).where(eq(timesheetRowVersion.rowId, row.id));
+  await ex.insert(timesheetRowVersion).values({
+    rowId: row.id,
+    centreId: row.centreId,
+    version: (last?.v ?? 0) + 1,
+    action,
+    summary,
+    actor,
+    snapshot: snapshotOf(row),
+  });
+}
+
+// ─── Reading a scan ──────────────────────────────────────────────────────────────
+
+/**
+ * Reads every page of an upload and stores one row per handwritten line, classified.
+ * A page that fails is reported on the upload; the others still land.
+ */
+export async function processUpload(uploadId: string): Promise<void> {
+  const [upload] = await db.select().from(timesheetUpload).where(eq(timesheetUpload.id, uploadId));
+  if (!upload) throw new Error('Upload not found');
+
+  const pages = await splitPdf(Buffer.from(upload.pdf, 'base64'));
+  type Usage = { inputTokens: number; outputTokens: number };
+  type PageResult = { ok: true; page: ExtractedPage; second: ExtractedPage | null; usage: Usage } | { ok: false; error: string };
+  const results: PageResult[] = new Array(pages.length);
+  const checkModel = timesheetCheckModel();
+  let next = 0;
+  await Promise.all(
+    Array.from({ length: Math.min(CONCURRENCY, pages.length) }, async () => {
+      while (next < pages.length) {
+        const i = next++;
+        try {
+          // Both readings at once. A failed second reading only loses the cross-check.
+          const [a, b] = await Promise.all([
+            extractPage(pages[i]!),
+            checkModel ? extractPage(pages[i]!, checkModel).catch(() => null) : Promise.resolve(null),
+          ]);
+          results[i] = {
+            ok: true,
+            page: a.page,
+            second: b?.page ?? null,
+            usage: { inputTokens: a.usage.inputTokens + (b?.usage.inputTokens ?? 0), outputTokens: a.usage.outputTokens + (b?.usage.outputTokens ?? 0) },
+          };
+        } catch (err) {
+          results[i] = { ok: false, error: (err as Error).message };
+        }
+      }
+    }),
+  );
+
+  const [roster, aliases] = await Promise.all([loadRoster(upload.centreId), loadAliases(upload.centreId)]);
+  const failed: string[] = [];
+  let inputTokens = 0;
+  let outputTokens = 0;
+  const datesWritten: string[] = [];
+  type NewRow = typeof timesheetRow.$inferInsert & { issues: string[]; status: string };
+  const toInsert: NewRow[] = [];
+
+  results.forEach((res, i) => {
+    if (!res.ok) {
+      failed.push(`page ${i + 1}: ${res.error}`);
+      datesWritten.push('');
+      return;
+    }
+    inputTokens += res.usage.inputTokens;
+    outputTokens += res.usage.outputTokens;
+    datesWritten.push(res.page.dateWritten);
+    // A scan can hold several days; each page is entered against its own date.
+    const year = Number(upload.classDate.slice(0, 4));
+    const pageDate = parseWrittenDate(res.page.dateWritten, year) ?? (res.second ? parseWrittenDate(res.second.dateWritten, year) : null);
+    const kept = res.page.rows.filter((raw) => raw.name.trim() || raw.levelSheet.trim() || raw.marks.trim());
+    const partners = res.second ? alignReadings(kept, res.second.rows) : kept.map(() => null);
+    kept.forEach((raw, k) => {
+      const secondRead = partners[k] ?? null;
+      const base = { raw, secondRead, levelSheet: null, marks: null, subject: null, allPerfect: raw.marksIsSingleLine };
+      const c = classifyRow(fieldsOf(base), roster, null, aliases, secondFieldsOf(base));
+      toInsert.push({
+        uploadId,
+        centreId: upload.centreId,
+        page: i + 1,
+        line: raw.line,
+        raw,
+        secondRead,
+        classDate: pageDate,
+        confirm: c.confirm,
+        shortlist: c.shortlist,
+        allPerfect: raw.marksIsSingleLine,
+        subject: c.subject,
+        studentGuid: c.studentGuid,
+        classId: c.classId,
+        studentName: c.studentName,
+        status: c.status,
+        issues: c.issues,
+        warnings: c.warnings,
+        candidates: c.candidates,
+      });
+    });
+  });
+
+  // Duplicates are a property of the whole scan, not of one row.
+  const dup = toInsert.map((r, idx) => ({
+    id: String(idx),
+    day: r.classDate ?? upload.classDate,
+    studentGuid: r.studentGuid ?? null,
+    subject: r.subject ?? null,
+    levelSheet: (r.raw as ExtractedRow).levelSheet,
+    status: r.status,
+    issues: r.issues,
+  }));
+  flagDuplicates(dup);
+  dup.forEach((d, idx) => {
+    const target = toInsert[idx]!;
+    target.status = d.status;
+    target.issues = d.issues;
+  });
+
+  await db.transaction(async (tx) => {
+    const inserted = toInsert.length ? await tx.insert(timesheetRow).values(toInsert).returning() : [];
+    for (const r of inserted) await addVersion(tx, r, 'read', 'Read from the scan', `Claude (${timesheetModel()})`);
+    const unmatched = inserted.filter((r) => r.status === 'unmatched');
+    if (unmatched.length) {
+      await tx.insert(timesheetUnmatched).values(unmatched.map((r) => unmatchedValues(r, upload.classDate))).onConflictDoNothing();
+    }
+    await tx
+      .update(timesheetUpload)
+      .set({
+        status: failed.length === pages.length ? 'failed' : 'done',
+        error: failed.length ? `Could not read ${failed.join('; ')}` : null,
+        pageCount: pages.length,
+        datesWritten,
+        inputTokens,
+        outputTokens,
+        model: checkModel ? `${timesheetModel()} + ${checkModel}` : timesheetModel(),
+      })
+      .where(eq(timesheetUpload.id, uploadId));
+  });
+}
+
+function unmatchedValues(r: TimesheetRow, classDate: string) {
+  const raw = r.raw as ExtractedRow;
+  return {
+    centreId: r.centreId,
+    uploadId: r.uploadId,
+    rowId: r.id,
+    writtenName: raw.name,
+    subject: r.subject ?? raw.subject,
+    levelSheet: r.levelSheet ?? raw.levelSheet,
+    time: r.time ?? raw.time,
+    marks: r.marks ?? raw.marks,
+    classDate,
+  };
+}
+
+// ─── The instructor's actions ────────────────────────────────────────────────────
+
+export type RowEdit = {
+  chosenGuid?: string | null;
+  subject?: string | null;
+  levelSheet?: string | null;
+  marks?: string | null;
+  allPerfect?: boolean;
+  targetDate?: string | null;
+  allowPartial?: boolean;
+};
+
+async function getRow(centreId: string, rowId: string): Promise<TimesheetRow> {
+  const [row] = await db.select().from(timesheetRow).where(and(eq(timesheetRow.id, rowId), eq(timesheetRow.centreId, centreId)));
+  if (!row) throw new Error('Row not found');
+  return row;
+}
+
+/**
+ * Re-runs every check on a row with the given values. A row becomes ready only if the
+ * corrected values pass; nobody marks it ready by hand.
+ */
+async function reclassify(row: TimesheetRow, edit: RowEdit, action: string, summary: string, actor: string): Promise<TimesheetRow> {
+  const merged = {
+    ...row,
+    subject: edit.subject !== undefined ? edit.subject : row.subject,
+    levelSheet: edit.levelSheet !== undefined ? edit.levelSheet : row.levelSheet,
+    marks: edit.marks !== undefined ? edit.marks : row.marks,
+    allPerfect: edit.allPerfect ?? row.allPerfect,
+    chosenGuid: edit.chosenGuid !== undefined ? edit.chosenGuid : row.chosenGuid,
+  };
+  const [roster, aliases] = await Promise.all([loadRoster(row.centreId), loadAliases(row.centreId)]);
+  const c = classifyRow(fieldsOf(merged), roster, merged.chosenGuid, aliases, secondFieldsOf(merged));
+
+  const siblings = await db
+    .select()
+    .from(timesheetRow)
+    .where(and(eq(timesheetRow.uploadId, row.uploadId), inArray(timesheetRow.status, ['ready', 'needs_review', 'entered', 'already_entered'])));
+  const me = { id: row.id, day: row.classDate ?? '', studentGuid: c.studentGuid, subject: c.subject as string | null, levelSheet: fieldsOf(merged).levelSheet, status: c.status as string, issues: c.issues };
+  flagDuplicates([
+    me,
+    ...siblings
+      .filter((s) => s.id !== row.id)
+      .map((s) => ({ id: s.id, day: s.classDate ?? '', studentGuid: s.studentGuid, subject: s.subject, levelSheet: fieldsOf(s).levelSheet, status: s.status, issues: [] as string[] })),
+  ]);
+
+  const [updated] = await db
+    .update(timesheetRow)
+    .set({
+      subject: c.subject,
+      levelSheet: merged.levelSheet,
+      marks: merged.marks,
+      allPerfect: merged.allPerfect,
+      chosenGuid: merged.chosenGuid,
+      studentGuid: c.studentGuid,
+      classId: c.classId,
+      studentName: c.studentName,
+      status: me.status,
+      issues: me.issues,
+      warnings: c.warnings,
+      confirm: c.confirm,
+      shortlist: c.shortlist,
+      candidates: c.candidates.length ? c.candidates : row.candidates,
+      targetDate: edit.targetDate !== undefined ? edit.targetDate : row.targetDate,
+      // A confirmation of "short, as written" is about these marks; new marks need a new one.
+      allowPartial: edit.allowPartial ?? (edit.marks !== undefined && edit.marks !== row.marks ? false : row.allowPartial),
+      ksisPlan: null,
+      updatedAt: new Date(),
+    })
+    .where(eq(timesheetRow.id, row.id))
+    .returning();
+  if (!updated) throw new Error('Row not found');
+  await syncUnmatched(updated);
+  await addVersion(db, updated, action, summary, actor);
+  return updated;
+}
+
+async function syncUnmatched(row: TimesheetRow) {
+  if (row.status === 'unmatched') {
+    const [upload] = await db.select({ classDate: timesheetUpload.classDate }).from(timesheetUpload).where(eq(timesheetUpload.id, row.uploadId));
+    if (upload) await db.insert(timesheetUnmatched).values(unmatchedValues(row, upload.classDate)).onConflictDoNothing();
+  } else {
+    await db.delete(timesheetUnmatched).where(eq(timesheetUnmatched.rowId, row.id));
+  }
+}
+
+function describeEdit(row: TimesheetRow, edit: RowEdit, studentName: string | null): string {
+  const f = fieldsOf(row);
+  const parts: string[] = [];
+  if (edit.chosenGuid !== undefined && edit.chosenGuid !== row.chosenGuid) parts.push(edit.chosenGuid ? `student → ${studentName ?? edit.chosenGuid}` : 'student → match by name');
+  if (edit.subject !== undefined && edit.subject !== (row.subject ?? '')) parts.push(`subject → ${edit.subject ?? '?'}`);
+  if (edit.levelSheet !== undefined && edit.levelSheet !== f.levelSheet) parts.push(`level-sheet ${f.levelSheet || '—'} → ${edit.levelSheet ?? '—'}`);
+  if (edit.marks !== undefined && edit.marks !== f.marks) parts.push(`marks ${f.marks || '—'} → ${edit.marks ?? '—'}`);
+  if (edit.allPerfect !== undefined && edit.allPerfect !== row.allPerfect) parts.push(edit.allPerfect ? 'marked all correct' : 'unmarked all correct');
+  if (edit.targetDate) parts.push(`enter on ${edit.targetDate}`);
+  if (edit.allowPartial) parts.push('confirmed short packet');
+  return parts.length ? parts.join(', ') : 'Re-checked';
+}
+
+export async function editRow(centreId: string, rowId: string, edit: RowEdit, actor: string, note?: string): Promise<TimesheetRow> {
+  const row = await getRow(centreId, rowId);
+  if (row.status === 'entered') throw new Error('This row is in KSIS. Undo it in KSIS first, then edit it.');
+
+  // Picking a student for a spelling that did not match teaches that spelling.
+  let pickedName: string | null = null;
+  if (edit.chosenGuid) {
+    const roster = await loadRoster(centreId);
+    const student = roster.find((s) => s.studentGuid === edit.chosenGuid);
+    pickedName = student?.name ?? null;
+    const written = (row.raw as ExtractedRow).name;
+    if (student && normaliseName(written) && nameSimilarity(written, student.name) < 0.95) {
+      await db
+        .insert(ksisAlias)
+        .values({ centreId, written: normaliseName(written), studentGuid: student.studentGuid, studentName: student.name, createdBy: actor })
+        .onConflictDoUpdate({
+          target: [ksisAlias.centreId, ksisAlias.written],
+          set: { studentGuid: student.studentGuid, studentName: student.name, createdBy: actor, createdAt: new Date() },
+        });
+    }
+  }
+
+  const updated = await reclassify(row, edit, 'edit', note ? `${note} (${describeEdit(row, edit, pickedName)})` : describeEdit(row, edit, pickedName), actor);
+
+  // Same spelling elsewhere on this scan, still waiting: try again with what was just learned.
+  if (pickedName) {
+    const written = normaliseName((row.raw as ExtractedRow).name);
+    const others = await db
+      .select()
+      .from(timesheetRow)
+      .where(and(eq(timesheetRow.uploadId, row.uploadId), inArray(timesheetRow.status, ['needs_review', 'unmatched'])));
+    for (const o of others) {
+      if (o.id !== row.id && !o.chosenGuid && normaliseName((o.raw as ExtractedRow).name) === written) {
+        await reclassify(o, {}, 'edit', `Re-checked: "${(o.raw as ExtractedRow).name}" is now remembered as ${pickedName}`, actor);
+      }
+    }
+  }
+  return updated;
+}
+
+export async function setIgnored(centreId: string, rowId: string, ignored: boolean, actor: string): Promise<void> {
+  const row = await getRow(centreId, rowId);
+  if (row.status === 'entered') throw new Error('This row is in KSIS. Undo it in KSIS first.');
+  if (ignored) {
+    const [updated] = await db.update(timesheetRow).set({ status: 'ignored', updatedAt: new Date() }).where(eq(timesheetRow.id, rowId)).returning();
+    if (updated) {
+      await db.delete(timesheetUnmatched).where(eq(timesheetUnmatched.rowId, rowId));
+      await addVersion(db, updated, 'ignore', 'Ignored — will not be entered', actor);
+    }
+  } else {
+    await reclassify(row, {}, 'restore', 'No longer ignored', actor);
+  }
+}
+
+/** The instructor says this student is not in KSIS: list it there, never enter it. */
+export async function markNotInKsis(centreId: string, rowId: string, actor: string, why: string): Promise<void> {
+  const row = await getRow(centreId, rowId);
+  if (row.status === 'entered') throw new Error('This row is in KSIS. Undo it in KSIS first.');
+  const [u] = await db
+    .update(timesheetRow)
+    .set({ status: 'unmatched', issues: ['Not in KSIS (instructor)'], updatedAt: new Date() })
+    .where(eq(timesheetRow.id, rowId))
+    .returning();
+  if (u) {
+    await syncUnmatched(u);
+    await addVersion(db, u, 'edit', why, actor);
+  }
+}
+
+/**
+ * Applies an instructor's plain-English note: Claude proposes the edit, and it goes
+ * through exactly the same checks as a manual fix.
+ */
+export async function applyNote(centreId: string, rowId: string, note: string, actor: string): Promise<string> {
+  const { interpretNote } = await import('./instruct');
+  const row = await getRow(centreId, rowId);
+  const [upload] = await db.select({ classDate: timesheetUpload.classDate }).from(timesheetUpload).where(eq(timesheetUpload.id, row.uploadId));
+  const roster = await loadRoster(centreId);
+  const f = fieldsOf(row);
+  const d = await interpretNote({
+    note,
+    row: {
+      writtenName: f.name,
+      subject: f.subject,
+      levelSheet: f.levelSheet,
+      marks: f.marks,
+      sheetDate: row.classDate ?? upload?.classDate ?? '',
+      issues: row.issues as string[],
+    },
+    roster,
+  });
+  const quoted = `Instructor note: "${note.slice(0, 200)}" — ${d.explanation}`;
+  if (d.action === 'unclear') throw new Error(`${d.explanation} Add a little more detail, or use Fix.`);
+  if (d.action === 'ignore') {
+    await setIgnored(centreId, rowId, true, actor);
+    return d.explanation;
+  }
+  if (d.action === 'not_in_ksis') {
+    await markNotInKsis(centreId, rowId, actor, quoted);
+    return d.explanation;
+  }
+  let chosenGuid: string | undefined;
+  if (d.studentName) {
+    const s = roster.find((x) => x.name.toLowerCase() === d.studentName.toLowerCase());
+    if (!s) throw new Error(`"${d.studentName}" is not in the KSIS student list. Use Fix to pick the student.`);
+    chosenGuid = s.studentGuid;
+  }
+  const edit: RowEdit = {
+    ...(chosenGuid ? { chosenGuid } : {}),
+    ...(d.subject ? { subject: d.subject } : {}),
+    ...(d.levelSheet ? { levelSheet: d.levelSheet } : {}),
+    ...(d.marks ? { marks: d.marks, allPerfect: false } : {}),
+    ...(d.allCorrect === 'yes' ? { allPerfect: true, marks: '~' } : {}),
+    ...(/^\d{4}-\d{2}-\d{2}$/.test(d.enterOnDate) ? { targetDate: d.enterOnDate } : {}),
+  };
+  const updated = await editRow(centreId, rowId, edit, actor, quoted);
+  return updated.status === 'ready' ? `${d.explanation} It is ready for KSIS.` : `${d.explanation} Still held: ${(updated.issues as string[])[0] ?? 'see the row'}`;
+}
+
+/** Puts a row back the way it was at an earlier version. Itself recorded as a new version. */
+export async function revertRow(centreId: string, rowId: string, version: number, actor: string): Promise<void> {
+  const row = await getRow(centreId, rowId);
+  if (row.status === 'entered') throw new Error('This row is in KSIS. Undo it in KSIS first, then revert.');
+  const [v] = await db
+    .select()
+    .from(timesheetRowVersion)
+    .where(and(eq(timesheetRowVersion.rowId, rowId), eq(timesheetRowVersion.version, version)));
+  if (!v) throw new Error('No such version');
+  const s = v.snapshot as RowSnapshot;
+  const updated = await reclassify(
+    row,
+    { chosenGuid: s.chosenGuid, subject: s.subject, levelSheet: s.levelSheet, marks: s.marks, allPerfect: s.allPerfect, targetDate: s.targetDate, allowPartial: s.allowPartial },
+    'revert',
+    `Reverted to version ${version}`,
+    actor,
+  );
+  if (s.status === 'ignored' && updated.status !== 'ignored') {
+    await setIgnored(centreId, rowId, true, actor);
+  }
+}
+
+/** Asks the next "Enter into KSIS" session to take this row's grades back out of KSIS. */
+export async function requestUndo(centreId: string, rowId: string, actor: string): Promise<void> {
+  const row = await getRow(centreId, rowId);
+  const [change] = await db
+    .select()
+    .from(ksisChange)
+    .where(and(eq(ksisChange.rowId, rowId), eq(ksisChange.status, 'applied')))
+    .orderBy(desc(ksisChange.createdAt))
+    .limit(1);
+  if (!change) throw new Error('There is nothing in KSIS to undo for this row.');
+  await db.update(ksisChange).set({ status: 'undo_requested', note: `Requested by ${actor}` }).where(eq(ksisChange.id, change.id));
+  await addVersion(db, row, 'edit', 'Undo in KSIS requested — runs in the next "Enter into KSIS" session', actor);
+}
+
+export async function cancelUndo(centreId: string, rowId: string, actor: string): Promise<void> {
+  const row = await getRow(centreId, rowId);
+  await db
+    .update(ksisChange)
+    .set({ status: 'applied', note: null })
+    .where(and(eq(ksisChange.rowId, rowId), eq(ksisChange.status, 'undo_requested')));
+  await addVersion(db, row, 'edit', 'Undo request cancelled', actor);
+}
+
+/** After a roster read: everything still waiting on a match gets another try. */
+export async function recheckWaiting(centreId: string): Promise<number> {
+  const waiting = await db
+    .select()
+    .from(timesheetRow)
+    .where(and(eq(timesheetRow.centreId, centreId), inArray(timesheetRow.status, ['needs_review', 'unmatched'])));
+  let changed = 0;
+  for (const r of waiting) {
+    const before = r.status;
+    const u = await reclassify(r, {}, 'edit', 'Re-checked against the updated KSIS student list', 'KSIS bot');
+    if (u.status !== before) changed++;
+  }
+  return changed;
+}
+
+// ─── What the bot works from, and what it reports ────────────────────────────────
+
+export type QueueItem = {
+  rowId: string;
+  updatedAt: string;
+  studentGuid: string;
+  classId: string;
+  studentName: string;
+  subject: Subject;
+  input: EntryInput;
+  /**
+   * Set when the student is not certain: try each, enter only if exactly one has this
+   * exact packet planned for the day. studentGuid/classId above are then empty.
+   */
+  shortlist?: ShortlistEntry[];
+  /**
+   * Card rows already filled by the bot from other time-sheet rows, per
+   * "studentGuid:classId" — so a packet repeated by plan goes on its next row.
+   */
+  usedRows: Record<string, number[]>;
+};
+
+export type UndoItem = {
+  changeId: string;
+  rowId: string;
+  studentGuid: string;
+  classId: string;
+  studentName: string;
+  subject: Subject;
+  cardRow: number;
+  cardDate: string;
+  cells: { col: number; before: string | null; after: string }[];
+};
+
+export async function buildQueue(centreId: string): Promise<{ items: QueueItem[]; undos: UndoItem[] }> {
+  const rows = await db
+    .select({ row: timesheetRow, classDate: timesheetUpload.classDate })
+    .from(timesheetRow)
+    .innerJoin(timesheetUpload, eq(timesheetUpload.id, timesheetRow.uploadId))
+    .where(and(eq(timesheetRow.centreId, centreId), eq(timesheetRow.status, 'ready')))
+    .orderBy(asc(timesheetUpload.classDate), asc(timesheetRow.page), asc(timesheetRow.line));
+
+  // Packets per student, subject and day on each scan, to recognise a several-packet day.
+  const uploadIds = [...new Set(rows.map((r) => r.row.uploadId))];
+  const all = uploadIds.length
+    ? await db
+        .select({ uploadId: timesheetRow.uploadId, day: timesheetRow.classDate, guid: timesheetRow.studentGuid, subject: timesheetRow.subject })
+        .from(timesheetRow)
+        .where(and(inArray(timesheetRow.uploadId, uploadIds), inArray(timesheetRow.status, ['ready', 'needs_review', 'entered', 'already_entered'])))
+    : [];
+  const packets = new Map<string, number>();
+  for (const r of all) {
+    const k = `${r.uploadId}:${r.day}:${r.guid}:${r.subject}`;
+    packets.set(k, (packets.get(k) ?? 0) + 1);
+  }
+
+  const applied = await db
+    .select({ rowId: ksisChange.rowId, guid: ksisChange.studentGuid, classId: ksisChange.classId, cardRow: ksisChange.cardRow, cardDate: ksisChange.cardDate })
+    .from(ksisChange)
+    .where(and(eq(ksisChange.centreId, centreId), inArray(ksisChange.status, ['applied', 'undo_requested'])));
+  const usedFor = (rowId: string) => {
+    const out: Record<string, number[]> = {};
+    for (const a of applied) if (a.rowId !== rowId) (out[`${a.guid}:${a.classId}`] ??= []).push(a.cardRow);
+    return out;
+  };
+
+  const roster = new Map((await loadRoster(centreId)).map((s) => [s.studentGuid, s]));
+  const items: QueueItem[] = [];
+  for (const { row, classDate } of rows) {
+    if (!row.subject) continue;
+    const subject = row.subject as Subject;
+    const f = fieldsOf(row);
+    const second = secondFieldsOf(row);
+    const marks = parseMarks(f.marks, f.allPerfect);
+    // The second reader's marks can disagree; "-97-79-" read as percentages is only a fallback.
+    const alts = [second ? parseMarks(second.marks, second.allPerfect) : null].filter(
+      (m): m is NonNullable<typeof m> => !!m && JSON.stringify(m) !== JSON.stringify(marks),
+    );
+    const fallbacks = [percentReadings(f.marks), second ? percentReadings(second.marks) : null].filter((m): m is NonNullable<typeof m> => !!m);
+    const base = {
+      rowId: row.id,
+      updatedAt: row.updatedAt.toISOString(),
+      subject,
+      usedRows: usedFor(row.id),
+    };
+    const input: EntryInput = {
+      classDate: row.classDate ?? classDate,
+      targetDate: row.targetDate,
+      allowPartial: row.allowPartial,
+      marks,
+      marksAlts: alts,
+      marksFallbacks: fallbacks,
+      levelSheets: [],
+    };
+    if (row.confirm === 'plan') {
+      const shortlist = row.shortlist as ShortlistEntry[];
+      if (!shortlist.length) continue;
+      items.push({ ...base, studentGuid: '', classId: '', studentName: shortlist.map((e) => e.studentName).join(' / '), input: { ...input, strict: true }, shortlist });
+      continue;
+    }
+    if (!row.studentGuid || !row.classId) continue;
+    const current = roster.get(row.studentGuid)?.subjects.find((s) => s.subject === subject)?.level ?? '';
+    const texts = [...new Set([f.levelSheet, second?.levelSheet].filter((x): x is string => !!x))];
+    const levelSheets = texts
+      .flatMap((t) => parseLevelSheet(t, subject))
+      // A sheet number written without its level ("5a") is given the student's current
+      // level — and still only entered if the day's packet agrees.
+      .map((ls) => (ls.level ? ls : { ...ls, level: current }))
+      .filter((ls, i, arr) => arr.findIndex((x) => x.level === ls.level && x.sheet === ls.sheet) === i);
+    items.push({
+      ...base,
+      studentGuid: row.studentGuid,
+      classId: row.classId,
+      studentName: row.studentName ?? '',
+      input: { ...input, levelSheets, multiPacket: (packets.get(`${row.uploadId}:${row.classDate}:${row.studentGuid}:${row.subject}`) ?? 0) > 1 },
+    });
+  }
+
+  const changes = await db.select().from(ksisChange).where(and(eq(ksisChange.centreId, centreId), eq(ksisChange.status, 'undo_requested')));
+  const undos: UndoItem[] = changes.map((c) => ({
+    changeId: c.id,
+    rowId: c.rowId,
+    studentGuid: c.studentGuid,
+    classId: c.classId,
+    studentName: c.studentName,
+    subject: c.subject as Subject,
+    cardRow: c.cardRow,
+    cardDate: c.cardDate,
+    cells: c.cells as UndoItem['cells'],
+  }));
+  return { items, undos };
+}
+
+export type BotResult = {
+  rowId: string;
+  mode: 'check' | 'enter';
+  /** For a shortlisted row: the one student whose score card confirmed it. */
+  confirmed?: { studentGuid: string; classId: string; studentName: string };
+  /**
+   * The score card settled it without a person: no similar student has this packet
+   * (not in KSIS), or a certain student's level is not planned (a practice packet).
+   */
+  resolution?: 'not_in_ksis' | 'practice';
+  plan: EntryPlan;
+  /** Present when grades were written: exactly what changed, and the card beforehand. */
+  change?: { cardRow: number; cardDate: string; cells: { col: number; before: string | null; after: string }[]; backup: unknown };
+  error?: string;
+};
+
+function describePlan(plan: EntryPlan): string {
+  if (plan.kind === 'write') return `${plan.date} ${plan.level} ${plan.from}–${plan.to}: ${plan.cells.map((c) => `${c.col}:${c.value}`).join(' ')}`;
+  if (plan.kind === 'review') return plan.reason;
+  return `${plan.date}: KSIS already held these grades`;
+}
+
+export async function recordBotResult(centreId: string, r: BotResult): Promise<{ ok: boolean; error?: string }> {
+  const row = await getRow(centreId, r.rowId).catch(() => null);
+  if (!row) return { ok: false, error: 'row not found' };
+  if (row.status !== 'ready') return { ok: false, error: `row is ${row.status}, not ready` };
+  const now = new Date();
+  if (r.confirmed && row.confirm === 'plan' && r.plan.kind !== 'review' && !r.error && r.mode === 'enter') {
+    // The score card settled who it is. Record the student, and the spelling for next time.
+    const written = normaliseName((row.raw as ExtractedRow).name);
+    await db
+      .update(timesheetRow)
+      .set({ studentGuid: r.confirmed.studentGuid, classId: r.confirmed.classId, studentName: r.confirmed.studentName })
+      .where(eq(timesheetRow.id, row.id));
+    row.studentGuid = r.confirmed.studentGuid;
+    row.classId = r.confirmed.classId;
+    row.studentName = r.confirmed.studentName;
+    row.warnings = [...(row.warnings as string[]), `Confirmed as ${r.confirmed.studentName}: the only one with this packet planned that day`];
+    if (written && nameSimilarity((row.raw as ExtractedRow).name, r.confirmed.studentName) < 0.95) {
+      await db
+        .insert(ksisAlias)
+        .values({ centreId, written, studentGuid: r.confirmed.studentGuid, studentName: r.confirmed.studentName, createdBy: 'KSIS check' })
+        .onConflictDoNothing();
+    }
+  }
+  const set = (values: Partial<typeof timesheetRow.$inferInsert>) =>
+    db.update(timesheetRow).set({ ...values, updatedAt: now }).where(eq(timesheetRow.id, row.id)).returning();
+
+  if (r.error) {
+    const [u] = await set({ status: 'needs_review', issues: [`KSIS entry stopped: ${r.error}`], ksisPlan: r.plan });
+    if (u) await addVersion(db, u, 'ksis_held', `KSIS entry stopped: ${r.error}`, 'KSIS bot');
+  } else if (r.plan.kind === 'review' && r.resolution === 'not_in_ksis') {
+    const [u] = await set({ status: 'unmatched', issues: [`Not in KSIS: no similar student has this packet planned (${r.plan.reason})`], ksisPlan: r.plan });
+    if (u) {
+      await syncUnmatched(u);
+      await addVersion(db, u, 'ksis_held', 'Moved to Not in KSIS: no similar student has this packet planned', 'KSIS bot');
+    }
+  } else if (r.plan.kind === 'review' && r.resolution === 'practice') {
+    const [u] = await set({ status: 'ignored', warnings: [...(row.warnings as string[]), `Practice packet: ${r.plan.reason}`], ksisPlan: r.plan });
+    if (u) await addVersion(db, u, 'ignore', `Ignored automatically as a practice packet: ${r.plan.reason}`, 'KSIS bot');
+  } else if (r.plan.kind === 'review') {
+    const [u] = await set({ status: 'needs_review', issues: [r.plan.reason], suggestedDate: r.plan.suggestedDate ?? null, ksisPlan: r.plan });
+    if (u) await addVersion(db, u, 'ksis_held', `Held by the KSIS check: ${r.plan.reason}`, 'KSIS bot');
+  } else if (r.mode === 'check') {
+    await set({ ksisPlan: r.plan });
+  } else {
+    const warnings = [...new Set([...((row.warnings as string[]) ?? []), ...r.plan.warnings])];
+    const status = r.plan.kind === 'write' ? 'entered' : 'already_entered';
+    const [u] = await set({ status, ksisPlan: r.plan, warnings, enteredAt: now });
+    if (r.plan.kind === 'write' && r.change && row.studentGuid && row.classId) {
+      await db.insert(ksisChange).values({
+        centreId,
+        rowId: row.id,
+        studentGuid: row.studentGuid,
+        classId: row.classId,
+        studentName: row.studentName ?? '',
+        subject: row.subject ?? '',
+        cardDate: r.change.cardDate,
+        cardRow: r.change.cardRow,
+        cells: r.change.cells,
+        backup: r.change.backup as object,
+      });
+    }
+    if (u) await addVersion(db, u, 'ksis_entered', status === 'entered' ? `Entered in KSIS: ${describePlan(r.plan)}` : describePlan(r.plan), 'KSIS bot');
+  }
+  return { ok: true };
+}
+
+export async function recordUndoResult(centreId: string, changeId: string, ok: boolean, note: string): Promise<void> {
+  const [change] = await db.select().from(ksisChange).where(and(eq(ksisChange.id, changeId), eq(ksisChange.centreId, centreId)));
+  if (!change) return;
+  if (!ok) {
+    await db.update(ksisChange).set({ status: 'undo_failed', note }).where(eq(ksisChange.id, changeId));
+    const row = await getRow(centreId, change.rowId).catch(() => null);
+    if (row) await addVersion(db, row, 'edit', `Undo in KSIS did not complete: ${note}`, 'KSIS bot');
+    return;
+  }
+  await db.update(ksisChange).set({ status: 'undone', note, undoneAt: new Date() }).where(eq(ksisChange.id, changeId));
+  const [u] = await db
+    .update(timesheetRow)
+    .set({ status: 'needs_review', issues: ['Taken back out of KSIS. Fix the row and it will be entered again, or ignore it.'], enteredAt: null, updatedAt: new Date() })
+    .where(eq(timesheetRow.id, change.rowId))
+    .returning();
+  if (u) await addVersion(db, u, 'ksis_undone', `Undone in KSIS: ${change.cardDate}, columns ${(change.cells as { col: number }[]).map((c) => c.col).join(', ')} cleared`, 'KSIS bot');
+}

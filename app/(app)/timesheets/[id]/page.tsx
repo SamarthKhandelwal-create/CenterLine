@@ -1,0 +1,187 @@
+import Link from 'next/link';
+import { notFound } from 'next/navigation';
+import { and, asc, desc, eq, inArray } from 'drizzle-orm';
+import { db } from '@/db';
+import { ksisChange, timesheetRow, timesheetRowVersion, timesheetUpload } from '@/db/schema';
+import { requireInstructor } from '@/lib/auth/current-user';
+import { loadRoster, fieldsOf } from '@/lib/timesheets/service';
+import type { ExtractedRow } from '@/lib/timesheets/extract';
+import type { Candidate } from '@/lib/timesheets/classify';
+import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
+import { KsisPanel } from '../ksis-panel';
+import { ClassDateForm, RowCard, type ChangeView, type RowView, type VersionView } from './row-card';
+
+export const dynamic = 'force-dynamic';
+
+const SECTIONS: { status: string; title: string; blurb: string }[] = [
+  {
+    status: 'needs_review',
+    title: 'Needs you',
+    blurb: 'Students in KSIS whose row has a problem. Each says why. Write a note, use Fix, or press Ignore — a fixed row is entered automatically while a KSIS session is open.',
+  },
+  { status: 'unmatched', title: 'Not in KSIS', blurb: 'Students who are not in KSIS. Listed only — nothing to do, and never entered. If one is really a misspelled KSIS student, write a note or use Fix.' },
+  {
+    status: 'ready',
+    title: 'Ready for KSIS',
+    blurb: 'Readable and placed. Each is checked against the packet KSIS planned for the day before any grade is typed; rows marked "KSIS will confirm" go in only if the score card settles who it is.',
+  },
+  { status: 'entered', title: 'Entered in KSIS', blurb: '' },
+  { status: 'already_entered', title: 'Already in KSIS', blurb: 'KSIS already had exactly these grades; nothing was typed.' },
+  { status: 'ignored', title: 'Skipped', blurb: 'Not entered: crossed off on the sheet (already in KSIS), practice packets, or ignored by you.' },
+];
+
+export default async function TimesheetUploadPage({ params }: { params: Promise<{ id: string }> }) {
+  const { centre } = await requireInstructor();
+  const { id } = await params;
+  const [upload] = await db
+    .select()
+    .from(timesheetUpload)
+    .where(and(eq(timesheetUpload.id, id), eq(timesheetUpload.centreId, centre.id)));
+  if (!upload) notFound();
+
+  const rows = await db.select().from(timesheetRow).where(eq(timesheetRow.uploadId, id)).orderBy(asc(timesheetRow.page), asc(timesheetRow.line));
+  const ids = rows.map((r) => r.id);
+  const versions = ids.length
+    ? await db.select().from(timesheetRowVersion).where(inArray(timesheetRowVersion.rowId, ids)).orderBy(asc(timesheetRowVersion.version))
+    : [];
+  const changes = ids.length ? await db.select().from(ksisChange).where(inArray(ksisChange.rowId, ids)).orderBy(desc(ksisChange.createdAt)) : [];
+
+  const roster = await loadRoster(centre.id);
+  const rosterOptions = roster
+    .map((s) => ({ guid: s.studentGuid, label: `${s.name} — ${s.subjects.map((x) => `${x.subject} ${x.level}`).join(', ')}` }))
+    .sort((a, b) => a.label.localeCompare(b.label));
+  const when = (d: Date) => d.toLocaleString('en-US', { timeZone: centre.timezone, month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+
+  const views: RowView[] = rows.map((r) => {
+    const raw = r.raw as ExtractedRow;
+    const f = fieldsOf(r);
+    const plan = r.ksisPlan as {
+      kind?: string;
+      partial?: { marked: number; planned: number };
+      date?: string;
+      level?: string;
+      from?: number;
+      to?: number;
+      cells?: { col: number; value: string }[];
+    } | null;
+    const change = changes.find((c) => c.rowId === r.id && c.status !== 'undone');
+    const vs: VersionView[] = versions
+      .filter((v) => v.rowId === r.id)
+      .map((v) => ({ version: v.version, action: v.action, summary: v.summary, actor: v.actor, at: when(v.createdAt) }));
+    const cv: ChangeView | null = change
+      ? {
+          status: change.status,
+          cardDate: change.cardDate,
+          cells: (change.cells as { col: number; after: string }[]).map((c) => `col ${c.col}: ${c.after}`).join(', '),
+          note: change.note,
+        }
+      : null;
+    return {
+      id: r.id,
+      page: r.page,
+      line: r.line,
+      status: r.status,
+      writtenName: raw.name,
+      chosenGuid: r.chosenGuid,
+      studentName: r.studentName,
+      subject: f.subject,
+      levelSheet: f.levelSheet,
+      marks: f.marks,
+      allPerfect: r.allPerfect,
+      time: r.time ?? raw.time,
+      comment: raw.comment,
+      issues: r.issues as string[],
+      warnings: r.warnings as string[],
+      candidates: r.candidates as Candidate[],
+      suggestedDate: r.suggestedDate,
+      targetDate: r.targetDate,
+      preview: plan?.kind === 'write' ? `${plan.date} · ${plan.level} ${plan.from}–${plan.to} · ${(plan.cells ?? []).map((c) => c.value).join(' ')}` : null,
+      partial: plan?.partial ?? null,
+      allowPartial: r.allowPartial,
+      versions: vs,
+      change: cv,
+      classDate: r.classDate ?? upload.classDate,
+      shortlist: r.confirm === 'plan' ? (r.shortlist as { studentName: string }[]).map((e) => e.studentName) : [],
+    };
+  });
+
+  const count = (s: string) => views.filter((v) => v.status === s).length;
+  const total = views.length;
+  const touchedByYou = (v: RowView) => v.versions.some((x) => x.actor !== 'KSIS bot' && !x.actor.startsWith('Claude'));
+  const automatic = views.filter((v) => ['ready', 'entered', 'already_entered'].includes(v.status) && !touchedByYou(v)).length;
+  const needsYou = count('needs_review');
+  const written = [...new Set((upload.datesWritten as string[]).filter(Boolean))];
+
+  return (
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <Link href="/timesheets" className="text-sm text-muted-foreground underline underline-offset-4">
+            Time sheets
+          </Link>
+          <h1 className="text-2xl font-semibold tracking-tight">{upload.fileName}</h1>
+          <p className="text-sm text-muted-foreground">
+            {upload.pageCount} pages · read by {upload.model}
+            {written.length > 0 && <> · date written on the sheets: {written.join(', ')}</>}
+          </p>
+          {upload.error && <p className="text-sm text-red-700">{upload.error}</p>}
+        </div>
+        <div className="flex flex-col items-end gap-2">
+          <ClassDateForm uploadId={upload.id} classDate={upload.classDate} />
+          <div className="flex gap-4">
+            <a href={`/api/timesheets/${upload.id}/pdf`} target="_blank" rel="noreferrer" className="text-sm underline underline-offset-4">
+              Open the scan
+            </a>
+            <a href={`/api/timesheets/unresolved?kind=needs-you&uploadId=${upload.id}`} className="text-sm underline underline-offset-4">
+              Needs you (CSV)
+            </a>
+            <a href={`/api/timesheets/unresolved?kind=not-in-ksis&uploadId=${upload.id}`} className="text-sm underline underline-offset-4">
+              Not in KSIS (CSV)
+            </a>
+          </div>
+        </div>
+      </div>
+
+      {total > 0 && (
+        <div className="grid gap-3 sm:grid-cols-4">
+          <Stat label="Rows read" value={total} />
+          <Stat label="Going in automatically" value={automatic} sub={`${Math.round((automatic / total) * 100)}% of rows`} />
+          <Stat label="Need you" value={needsYou} sub={needsYou ? 'see below' : 'nothing to do'} tone={needsYou ? 'amber' : undefined} />
+          <Stat label="Not in KSIS" value={count('unmatched')} sub="listed, never entered" />
+        </div>
+      )}
+
+      <KsisPanel />
+
+      {SECTIONS.map((s) => {
+        const list = views.filter((v) => v.status === s.status);
+        if (list.length === 0) return null;
+        return (
+          <Card key={s.status}>
+            <CardHeader>
+              <CardTitle className="text-base">
+                {s.title} ({list.length})
+              </CardTitle>
+              {s.blurb && <p className="text-sm text-muted-foreground">{s.blurb}</p>}
+            </CardHeader>
+            <CardContent className="space-y-2">
+              {list.map((v) => (
+                <RowCard key={v.id} uploadId={upload.id} row={v} roster={rosterOptions} />
+              ))}
+            </CardContent>
+          </Card>
+        );
+      })}
+    </div>
+  );
+}
+
+function Stat({ label, value, sub, tone }: { label: string; value: number; sub?: string; tone?: 'amber' }) {
+  return (
+    <div className={`rounded-md border bg-background p-3 ${tone === 'amber' ? 'border-amber-300 bg-amber-50' : ''}`}>
+      <div className="text-xs text-muted-foreground">{label}</div>
+      <div className="text-2xl font-semibold">{value}</div>
+      {sub && <div className="text-xs text-muted-foreground">{sub}</div>}
+    </div>
+  );
+}

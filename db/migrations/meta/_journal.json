@@ -57,6 +57,34 @@
       "when": 1794416992416,
       "tag": "0007_clear_solo",
       "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "7",
+      "when": 1796584687165,
+      "tag": "0008_bumpy_gladiator",
+      "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "7",
+      "when": 1796585372094,
+      "tag": "0009_ancient_screwball",
+      "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "7",
+      "when": 1796587281155,
+      "tag": "0010_purple_stone_men",
+      "breakpoints": true
+    },
+    {
+      "idx": 11,
+      "version": "7",
+      "when": 1796589013964,
+      "tag": "0011_lazy_beast",
+      "breakpoints": true
     }
   ]
 }

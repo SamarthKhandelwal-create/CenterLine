@@ -11,6 +11,7 @@ import {
   uniqueIndex,
   check,
   pgEnum,
+  jsonb,
 } from 'drizzle-orm/pg-core';
 import { relations, sql } from 'drizzle-orm';
 
@@ -337,6 +338,268 @@ export const complianceAttestation = pgTable(
   (t) => [index('attestation_centre_req_idx').on(t.centreId, t.requirementId, t.confirmedAt.desc())],
 );
 
+/**
+ * The KSIS roster, as last read from Report B by the KSIS bot (scripts/ksis-bot.ts).
+ * Time-sheet rows are matched against this, not against `student`: KSIS is where the
+ * data goes, it carries full names, and its current level per subject is what tells
+ * two students with the same first name apart.
+ */
+export const ksisStudent = pgTable(
+  'ksis_student',
+  {
+    centreId: uuid('centre_id')
+      .notNull()
+      .references(() => centre.id, { onDelete: 'cascade' }),
+    studentGuid: text('student_guid').notNull(),
+    studentId: text('student_id').notNull(),
+    /** Family name first, as KSIS shows it. */
+    name: text('name').notNull(),
+    /** RosterSubject[] — see lib/timesheets/match.ts. */
+    subjects: jsonb('subjects').notNull(),
+    syncedAt: timestamp('synced_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [primaryKey({ columns: [t.centreId, t.studentGuid] })],
+);
+
+/** One uploaded scan of time sheets. The PDF is kept so a reviewer can look at the page. */
+export const timesheetUpload = pgTable(
+  'timesheet_upload',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    centreId: uuid('centre_id')
+      .notNull()
+      .references(() => centre.id, { onDelete: 'cascade' }),
+    uploadedBy: uuid('uploaded_by').references(() => user.id, { onDelete: 'set null' }),
+    fileName: text('file_name').notNull(),
+    /** Base64. A day's scan is a few MB; kept with the rows it explains. */
+    pdf: text('pdf').notNull(),
+    pageCount: integer('page_count').notNull().default(0),
+    /** YYYY-MM-DD. The day the sheets were filled in; every row is entered against it. */
+    classDate: text('class_date').notNull(),
+    /** What the sheet's own Date box said, per page, for the reviewer to compare. */
+    datesWritten: jsonb('dates_written').notNull().default(sql`'[]'::jsonb`),
+    model: text('model').notNull(),
+    inputTokens: integer('input_tokens').notNull().default(0),
+    outputTokens: integer('output_tokens').notNull().default(0),
+    /** reading | done | failed */
+    status: text('status').notNull().default('reading'),
+    error: text('error'),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [index('timesheet_upload_centre_idx').on(t.centreId, t.createdAt.desc())],
+);
+
+/**
+ * One handwritten row, what was read from it, and where it is on the way to KSIS.
+ *
+ * status:
+ *   ready            matched and readable; the bot will check it against the KSIS plan
+ *   needs_review     a person must look (reason in `issues`)
+ *   unmatched        no such student in KSIS — copied to timesheet_unmatched
+ *   ignored          the instructor chose not to enter it
+ *   entered          written to KSIS and read back
+ *   already_entered  KSIS already held exactly these values
+ */
+export const timesheetRow = pgTable(
+  'timesheet_row',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    uploadId: uuid('upload_id')
+      .notNull()
+      .references(() => timesheetUpload.id, { onDelete: 'cascade' }),
+    centreId: uuid('centre_id')
+      .notNull()
+      .references(() => centre.id, { onDelete: 'cascade' }),
+    page: integer('page').notNull(),
+    line: integer('line').notNull(),
+    /** ExtractedRow exactly as the model returned it. Never edited. */
+    raw: jsonb('raw').notNull(),
+    /** The same row as an independent second reading saw it (TIMESHEET_CHECK_MODEL), or null. */
+    secondRead: jsonb('second_read'),
+    /** YYYY-MM-DD from this row's page, when its Date box was readable. Else the upload's date. */
+    classDate: text('class_date'),
+    /**
+     * none: the student is certain. plan: `shortlist` holds who it could be, and the bot
+     * enters the row only if exactly one of them has this exact packet planned that day.
+     */
+    confirm: text('confirm').notNull().default('none'),
+    shortlist: jsonb('shortlist').notNull().default(sql`'[]'::jsonb`),
+    subject: text('subject'),
+    studentGuid: text('student_guid'),
+    classId: text('class_id'),
+    studentName: text('student_name'),
+    /** The student the instructor picked by hand, which overrides name matching. */
+    chosenGuid: text('chosen_guid'),
+    /** The level-sheet as it stands after any reviewer edit. */
+    levelSheet: text('level_sheet'),
+    marks: text('marks'),
+    allPerfect: boolean('all_perfect').notNull().default(false),
+    time: text('time'),
+    status: text('status').notNull(),
+    issues: jsonb('issues').notNull().default(sql`'[]'::jsonb`),
+    warnings: jsonb('warnings').notNull().default(sql`'[]'::jsonb`),
+    /** Match candidates a reviewer can choose between. */
+    candidates: jsonb('candidates').notNull().default(sql`'[]'::jsonb`),
+    /** Accepted "enter it on the day it was planned for" fallback. */
+    targetDate: text('target_date'),
+    /**
+     * A reviewer confirmed the student really did fewer sheets than KSIS planned.
+     * Without it a short row is held, because one dash the reader missed looks exactly
+     * like a sheet the student skipped, and would shift every score after it.
+     */
+    allowPartial: boolean('allow_partial').notNull().default(false),
+    suggestedDate: text('suggested_date'),
+    /** The last plan the bot made for this row, written or not. */
+    ksisPlan: jsonb('ksis_plan'),
+    enteredAt: timestamp('entered_at', { withTimezone: true }),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    index('timesheet_row_upload_idx').on(t.uploadId, t.page, t.line),
+    index('timesheet_row_centre_status_idx').on(t.centreId, t.status),
+  ],
+);
+
+/**
+ * Names on the sheets that are not students in KSIS. Kept apart from the rows that go
+ * to KSIS, and shown only to the instructor (/timesheets/unmatched): these are often
+ * trial students or children not yet enrolled, and nothing about them is sent anywhere.
+ */
+export const timesheetUnmatched = pgTable(
+  'timesheet_unmatched',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    centreId: uuid('centre_id')
+      .notNull()
+      .references(() => centre.id, { onDelete: 'cascade' }),
+    uploadId: uuid('upload_id')
+      .notNull()
+      .references(() => timesheetUpload.id, { onDelete: 'cascade' }),
+    rowId: uuid('row_id')
+      .notNull()
+      .references(() => timesheetRow.id, { onDelete: 'cascade' }),
+    writtenName: text('written_name').notNull(),
+    subject: text('subject'),
+    levelSheet: text('level_sheet'),
+    time: text('time'),
+    marks: text('marks'),
+    classDate: text('class_date').notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    uniqueIndex('timesheet_unmatched_row_unique').on(t.rowId),
+    index('timesheet_unmatched_centre_idx').on(t.centreId, t.createdAt.desc()),
+  ],
+);
+
+/**
+ * Spellings the instructor has corrected: when they pick Viart for a row written
+ * "Vijat", the next "Vijat" is matched to Viart without asking. Visible and removable
+ * on /timesheets, because a wrong one would quietly mis-file every later row.
+ */
+export const ksisAlias = pgTable(
+  'ksis_alias',
+  {
+    centreId: uuid('centre_id')
+      .notNull()
+      .references(() => centre.id, { onDelete: 'cascade' }),
+    /** normaliseName() of the spelling on the sheet. */
+    written: text('written').notNull(),
+    studentGuid: text('student_guid').notNull(),
+    studentName: text('student_name').notNull(),
+    createdBy: text('created_by').notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [primaryKey({ columns: [t.centreId, t.written] })],
+);
+
+/**
+ * Every state a time-sheet row has been in, in order — the row's history, like a
+ * commit log. Append-only: a revert is a new version, not a deletion.
+ */
+export const timesheetRowVersion = pgTable(
+  'timesheet_row_version',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    rowId: uuid('row_id')
+      .notNull()
+      .references(() => timesheetRow.id, { onDelete: 'cascade' }),
+    centreId: uuid('centre_id')
+      .notNull()
+      .references(() => centre.id, { onDelete: 'cascade' }),
+    version: integer('version').notNull(),
+    /** read | edit | ignore | restore | revert | ksis_check | ksis_entered | ksis_held | ksis_undone */
+    action: text('action').notNull(),
+    summary: text('summary').notNull(),
+    actor: text('actor').notNull(),
+    snapshot: jsonb('snapshot').notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [uniqueIndex('timesheet_row_version_unique').on(t.rowId, t.version)],
+);
+
+/**
+ * Every change the bot made in KSIS: which cells, what they held before and after,
+ * and the whole score card as it was beforehand. This is what Undo works from.
+ */
+export const ksisChange = pgTable(
+  'ksis_change',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    centreId: uuid('centre_id')
+      .notNull()
+      .references(() => centre.id, { onDelete: 'cascade' }),
+    rowId: uuid('row_id')
+      .notNull()
+      .references(() => timesheetRow.id, { onDelete: 'cascade' }),
+    studentGuid: text('student_guid').notNull(),
+    classId: text('class_id').notNull(),
+    studentName: text('student_name').notNull(),
+    subject: text('subject').notNull(),
+    cardDate: text('card_date').notNull(),
+    cardRow: integer('card_row').notNull(),
+    /** [{ col, before, after }] — score columns 1–10 only. */
+    cells: jsonb('cells').notNull(),
+    /** The score card's full contents before the change. */
+    backup: jsonb('backup').notNull(),
+    /** applied | undo_requested | undone | undo_failed */
+    status: text('status').notNull().default('applied'),
+    note: text('note'),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    undoneAt: timestamp('undone_at', { withTimezone: true }),
+  },
+  (t) => [
+    index('ksis_change_row_idx').on(t.rowId),
+    index('ksis_change_centre_status_idx').on(t.centreId, t.status),
+  ],
+);
+
+/**
+ * One KSIS session: the bot's browser window, from the instructor signing in until it
+ * is closed. Started and stopped from /timesheets; the bot reports here as it works.
+ */
+export const ksisJob = pgTable(
+  'ksis_job',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    centreId: uuid('centre_id')
+      .notNull()
+      .references(() => centre.id, { onDelete: 'cascade' }),
+    /** check: compare with KSIS, change nothing. enter: fill in grades. */
+    mode: text('mode').notNull(),
+    /** starting | waiting_login | working | watching | stopped | failed */
+    status: text('status').notNull().default('starting'),
+    message: text('message'),
+    log: jsonb('log').notNull().default(sql`'[]'::jsonb`),
+    stopRequested: boolean('stop_requested').notNull().default(false),
+    startedBy: text('started_by').notNull(),
+    heartbeatAt: timestamp('heartbeat_at', { withTimezone: true }).notNull().defaultNow(),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    endedAt: timestamp('ended_at', { withTimezone: true }),
+  },
+  (t) => [index('ksis_job_centre_idx').on(t.centreId, t.createdAt.desc())],
+);
+
 export const centreRelations = relations(centre, ({ many }) => ({
   users: many(user),
   students: many(student),
@@ -374,3 +637,10 @@ export type PasswordResetToken = typeof passwordResetToken.$inferSelect;
 export type EventType = (typeof eventType.enumValues)[number];
 export type CaptureMethod = (typeof captureMethod.enumValues)[number];
 export type UserRole = (typeof userRole.enumValues)[number];
+export type KsisStudent = typeof ksisStudent.$inferSelect;
+export type TimesheetUpload = typeof timesheetUpload.$inferSelect;
+export type TimesheetRow = typeof timesheetRow.$inferSelect;
+export type TimesheetUnmatched = typeof timesheetUnmatched.$inferSelect;
+export type KsisChange = typeof ksisChange.$inferSelect;
+export type KsisJob = typeof ksisJob.$inferSelect;
+export type TimesheetRowVersion = typeof timesheetRowVersion.$inferSelect;

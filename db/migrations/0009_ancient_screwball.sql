@@ -1,0 +1,1 @@
+ALTER TABLE "timesheet_row" ADD COLUMN "allow_partial" boolean DEFAULT false NOT NULL;

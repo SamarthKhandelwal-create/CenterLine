@@ -1,0 +1,95 @@
+'use server';
+
+import { revalidatePath } from 'next/cache';
+import { and, eq } from 'drizzle-orm';
+import { db } from '@/db';
+import { ksisAlias, timesheetUpload } from '@/db/schema';
+import { requireInstructor } from '@/lib/auth/current-user';
+import { applyNote, cancelUndo, editRow, requestUndo, revertRow, setIgnored, type RowEdit } from '@/lib/timesheets/service';
+
+// Every action here re-checks that the caller is the centre's instructor, on the
+// server, whatever the page showed them.
+
+type Result = { error?: string };
+
+function clean(v: unknown): string | null | undefined {
+  if (v === undefined) return undefined;
+  const s = String(v ?? '').trim();
+  return s === '' ? null : s;
+}
+
+async function run(uploadId: string, fn: (centreId: string, actor: string) => Promise<unknown>): Promise<Result> {
+  const { centre, user } = await requireInstructor();
+  try {
+    await fn(centre.id, user.name);
+  } catch (err) {
+    return { error: (err as Error).message };
+  }
+  revalidatePath(`/timesheets/${uploadId}`);
+  revalidatePath('/timesheets');
+  return {};
+}
+
+export async function saveRow(uploadId: string, rowId: string, edit: RowEdit): Promise<Result> {
+  return run(uploadId, (centreId, actor) =>
+    editRow(
+      centreId,
+      rowId,
+      {
+        chosenGuid: clean(edit.chosenGuid),
+        subject: clean(edit.subject),
+        levelSheet: clean(edit.levelSheet),
+        marks: clean(edit.marks),
+        allPerfect: edit.allPerfect,
+        targetDate: clean(edit.targetDate),
+        allowPartial: edit.allowPartial,
+      },
+      actor,
+    ),
+  );
+}
+
+/** The instructor's plain-English note on a row, turned into the fix it describes. */
+export async function noteRow(uploadId: string, rowId: string, note: string): Promise<{ error?: string; done?: string }> {
+  const { centre, user } = await requireInstructor();
+  if (!note.trim()) return { error: 'Write what is right about this row.' };
+  try {
+    const done = await applyNote(centre.id, rowId, note.trim(), user.name);
+    revalidatePath(`/timesheets/${uploadId}`);
+    return { done };
+  } catch (err) {
+    return { error: (err as Error).message };
+  }
+}
+
+export async function ignoreRow(uploadId: string, rowId: string, ignored: boolean): Promise<Result> {
+  return run(uploadId, (centreId, actor) => setIgnored(centreId, rowId, ignored, actor));
+}
+
+export async function revertToVersion(uploadId: string, rowId: string, version: number): Promise<Result> {
+  return run(uploadId, (centreId, actor) => revertRow(centreId, rowId, version, actor));
+}
+
+export async function undoInKsis(uploadId: string, rowId: string): Promise<Result> {
+  return run(uploadId, (centreId, actor) => requestUndo(centreId, rowId, actor));
+}
+
+export async function cancelUndoInKsis(uploadId: string, rowId: string): Promise<Result> {
+  return run(uploadId, (centreId, actor) => cancelUndo(centreId, rowId, actor));
+}
+
+export async function setClassDate(uploadId: string, classDate: string): Promise<void> {
+  const { centre } = await requireInstructor();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(classDate)) return;
+  await db
+    .update(timesheetUpload)
+    .set({ classDate })
+    .where(and(eq(timesheetUpload.id, uploadId), eq(timesheetUpload.centreId, centre.id)));
+  revalidatePath(`/timesheets/${uploadId}`);
+}
+
+export async function forgetSpelling(written: string): Promise<void> {
+  const { centre } = await requireInstructor();
+  await db.delete(ksisAlias).where(and(eq(ksisAlias.centreId, centre.id), eq(ksisAlias.written, written)));
+  revalidatePath('/timesheets');
+}

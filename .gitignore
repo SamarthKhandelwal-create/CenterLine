@@ -19,3 +19,8 @@ next-env.d.ts
 *.xlsx
 *.xls
 !tests/fixtures/*
+
+# KSIS bot: its signed-in browser profile, card backups (student scores) and kill switch.
+.ksis-profile
+.ksis-backups
+.ksis-stop

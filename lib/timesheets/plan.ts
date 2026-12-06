@@ -1,0 +1,267 @@
+import { scoreColumn, type KsisScore, type LevelSheet, type ParsedMarks } from './notation';
+
+/**
+ * Which score cells to fill on one KSIS score card for one time-sheet row — or why not.
+ *
+ * KSIS already knows what each student was meant to do each day: every row of the
+ * score card carries a planned level and sheet range (C 146–150 on the 17th). That
+ * plan is the check on everything read off the paper. Scores are only written when
+ * the sheet number on the paper agrees with a planned packet; anything else goes back
+ * to the instructor with the reason and, where one exists, the obvious fix.
+ *
+ * Grades only: the only cells this ever plans are the ten score cells. Time, comments,
+ * levels and the plan itself are never touched.
+ *
+ * Pure: the bot reads the card, this decides, the bot clicks. Tested without a browser.
+ */
+
+export type CardRow = {
+  /** 0-based row index in the score card sheet. */
+  row: number;
+  /** ISO date, YYYY-MM-DD. */
+  date: string;
+  /** 'C' class day, 'H' home day, '' no study (Sundays). */
+  ch: string;
+  level: string;
+  from: number | null;
+  to: number | null;
+  /** Ten score cells, index 0 = column "1". Empty cells are null. */
+  scores: (string | null)[];
+};
+
+export type EntryInput = {
+  /** ISO date the sheet was filled in. */
+  classDate: string;
+  /** Every reading of the written level-sheet that is a real worksheet. */
+  levelSheets: LevelSheet[];
+  marks: ParsedMarks;
+  /** Set by the instructor who accepted "enter it on the day it was planned for". */
+  targetDate?: string | null;
+  /** Set by the instructor who confirmed the student did fewer sheets than planned. */
+  allowPartial?: boolean;
+  /**
+   * The same student has another packet in this subject on the same scan. A packet
+   * whose sheets are exactly another day's planned packet is then the student working
+   * ahead (or catching up) in class, not a mistake, and goes on that day's row.
+   */
+  multiPacket?: boolean;
+  /**
+   * The marks as an independent second reading saw them. Where the two disagree, the
+   * one that fits the packet KSIS planned is used; if both fit with different grades,
+   * nothing is entered.
+   */
+  marksAlts?: ParsedMarks[];
+  /**
+   * Readings tried only when nothing above fits: two-digit groups between dashes read
+   * as one sheet's percentage ("-97-79-"). Never used to contradict a reading that fits.
+   */
+  marksFallbacks?: ParsedMarks[];
+  /**
+   * The student is not certain (a misspelled name, or a level KSIS does not show), so
+   * the score card itself must confirm it: the exact packet, planned on the sheet's
+   * date or in the week before it, every sheet marked. No short packets.
+   */
+  strict?: boolean;
+  /**
+   * The student is certain but the written level is not theirs: accept the sheet number
+   * alone when it is exactly the packet planned for the sheet's date (a misread level).
+   */
+  trustSheetNumber?: boolean;
+  /** Card rows already filled from other rows of this scan (a packet repeated by plan). */
+  usedRows?: number[];
+};
+
+export type CellWrite = { col: number; value: KsisScore };
+
+export type EntryPlan =
+  | { kind: 'write'; row: number; date: string; level: string; from: number; to: number; cells: CellWrite[]; warnings: string[] }
+  | { kind: 'already_entered'; row: number; date: string; warnings: string[] }
+  | {
+      kind: 'review';
+      reason: string;
+      suggestedDate?: string;
+      /** The row is short of the plan; the instructor may confirm it as written. */
+      partial?: { marked: number; planned: number };
+      /** The card does not cover the date: widen the score card's date range and try again. */
+      offCard?: boolean;
+      /** The card covers the date and nothing on it is this packet. */
+      noMatch?: boolean;
+    };
+
+/** How far from the sheet's date a packet may be planned and still be the one meant. */
+const BACK_DAYS = 21;
+/** Students may work up to two weeks ahead (the centre's rule). */
+const AHEAD_DAYS = 14;
+/** For a student who is not certain, only packets close to the sheet's date confirm who it is. */
+const STRICT_BACK_DAYS = 7;
+const STRICT_AHEAD_DAYS = 7;
+
+export function planEntry(card: CardRow[], input: EntryInput): EntryPlan {
+  if (input.levelSheets.length === 0) return { kind: 'review', reason: 'No level and sheet number could be read' };
+  const classDate = input.classDate;
+  const used = new Set(input.usedRows ?? []);
+
+  // Where on the card could this be? A planned packet that contains the written sheet
+  // (students can start partway through a packet), at the written level — or, for a
+  // misread level, the sheet number alone on the sheet's own date.
+  type Option = { row: CardRow; start: number; how: 'date' | 'chosen' | 'nearby' | 'level'; dist: number };
+  const options: Option[] = [];
+  const back = input.strict ? STRICT_BACK_DAYS : BACK_DAYS;
+  const ahead = input.strict ? STRICT_AHEAD_DAYS : AHEAD_DAYS;
+  for (const r of card) {
+    if (r.from == null || r.to == null || used.has(r.row)) continue;
+    const d = days(classDate, r.date);
+    if (input.targetDate ? r.date !== input.targetDate : d > ahead || -d > back) continue;
+    for (const ls of input.levelSheets) {
+      if (ls.level !== '' && ls.level !== r.level) continue;
+      // An uncertain student must match the packet's first sheet exactly.
+      const ok = input.strict ? ls.sheet === r.from : ls.sheet >= r.from && ls.sheet <= r.to;
+      if (!ok) continue;
+      options.push({ row: r, start: ls.sheet, how: input.targetDate ? 'chosen' : d === 0 ? 'date' : 'nearby', dist: d });
+      break;
+    }
+  }
+  if (!options.length && input.trustSheetNumber && !input.targetDate) {
+    for (const r of card) if (r.date === classDate && !used.has(r.row) && input.levelSheets.some((ls) => ls.sheet === r.from)) options.push({ row: r, start: r.from!, how: 'level', dist: 0 });
+  }
+  if (!options.length) return explainNoMatch(card, input);
+  // The sheet's own date first, then the most recent past, then the near future;
+  // a packet starting exactly at the written sheet before one it starts partway into.
+  const rank = (o: Option) => (o.dist === 0 ? 0 : o.dist < 0 ? 1 : 2) * 1000 + Math.abs(o.dist) * 2 + (o.start === o.row.from ? 0 : 1);
+  options.sort((a, b) => rank(a) - rank(b));
+
+  let firstProblem: EntryPlan | null = null;
+  let kept: { row: number; date: string; reason: string } | null = null;
+  for (const { row: target, start, how } of options) {
+    const date = target.date;
+    const warnings: string[] = [];
+    if (how === 'chosen' && date !== classDate) warnings.push(`Entered on ${fmt(date)}, the day the instructor chose, not ${fmt(classDate)}`);
+    if (how === 'nearby') warnings.push(`${target.level} ${target.from}–${target.to} is planned for ${fmt(date)} (homework, or working ahead), so it goes on that row`);
+    if (how === 'level') warnings.push(`The sheet's level did not match, but the sheet number is exactly ${target.level} ${target.from}, planned for this day`);
+    if (start !== target.from) warnings.push(`Starts at sheet ${start}, partway through the ${target.from}–${target.to} packet`);
+
+    // Sheets from the written one to the end of the packet. Fewer is normal — counts vary.
+    const available = target.to! - start + 1;
+    const primary = scoresFor(input.marks, available, target, start, date);
+    const alts = (input.marksAlts ?? []).map((m) => scoresFor(m, available, target, start, date));
+    let chosen: Fit | null = null;
+    if (primary.kind === 'fit') {
+      const clash = alts.find((a) => a.kind === 'fit' && a.scores.join() !== primary.scores.join());
+      if (clash && clash.kind === 'fit') {
+        firstProblem ??= { kind: 'review', reason: `The two readings of the marks disagree (${primary.scores.join(' ')} vs ${clash.scores.join(' ')}) — check the paper` };
+        continue;
+      }
+      chosen = primary;
+    } else {
+      const fitting = alts.filter((a): a is Fit => a.kind === 'fit');
+      const fallbacks = (input.marksFallbacks ?? []).map((m) => scoresFor(m, available, target, start, date)).filter((a): a is Fit => a.kind === 'fit');
+      if (fitting.length > 0 && new Set(fitting.map((f) => f.scores.join())).size === 1) {
+        chosen = { ...fitting[0]!, warnings: [...fitting[0]!.warnings, 'Used the other reading of the marks, which fits the planned packet'] };
+      } else if (!fitting.length && fallbacks.length > 0 && new Set(fallbacks.map((f) => f.scores.join())).size === 1) {
+        chosen = { ...fallbacks[0]!, warnings: [...fallbacks[0]!.warnings, 'Read two-digit marks as one sheet\'s percentage, which fits the planned packet'] };
+      } else {
+        firstProblem ??= primary;
+        continue;
+      }
+    }
+    warnings.push(...chosen.warnings);
+
+    // KSIS wins: a box that already holds a different grade is never changed.
+    const cells: CellWrite[] = [];
+    let conflict: string | null = null;
+    for (let i = 0; i < chosen.scores.length; i++) {
+      const col = scoreColumn(start + i);
+      const want = chosen.scores[i]!;
+      const existing = normaliseScore(target.scores[col - 1]);
+      if (existing == null) cells.push({ col, value: want });
+      else if (existing !== want) {
+        conflict = `KSIS already had a different grade for ${fmt(date)} (sheet ${start + i}: KSIS ${existing}, paper ${want}); KSIS kept its grade`;
+        break;
+      }
+    }
+    if (conflict) {
+      kept ??= { row: target.row, date, reason: conflict };
+      continue;
+    }
+    if (cells.length === 0) return { kind: 'already_entered', row: target.row, date, warnings };
+    return { kind: 'write', row: target.row, date, level: target.level, from: target.from!, to: target.to!, cells, warnings };
+  }
+  if (kept) return { kind: 'already_entered', row: kept.row, date: kept.date, warnings: [kept.reason] };
+  return firstProblem ?? explainNoMatch(card, input);
+}
+
+/** Why no planned packet fits, in the instructor's terms, with the nearest planned day if there is one. */
+function explainNoMatch(card: CardRow[], input: EntryInput): EntryPlan {
+  const date = input.targetDate || input.classDate;
+  for (const ls of input.levelSheets) {
+    const elsewhere = card.find((r) => r.date !== date && r.from === ls.sheet && (ls.level === '' || r.level === ls.level));
+    if (elsewhere) {
+      return input.strict
+        ? { kind: 'review', reason: `${label(ls)} is planned for ${fmt(elsewhere.date)}, too far from ${fmt(date)} to confirm who this is`, noMatch: true }
+        : { kind: 'review', reason: `${label(ls)} is planned for ${fmt(elsewhere.date)}, further from ${fmt(date)} than homework or working ahead`, suggestedDate: elsewhere.date };
+    }
+  }
+  const t = card.find((r) => r.date === date);
+  if (!t) return { kind: 'review', reason: `The KSIS score card does not show ${fmt(date)}`, offCard: true };
+  const midSet = input.levelSheets.find((ls) => (ls.level === '' || ls.level === t.level) && t.from != null && t.to != null && ls.sheet > t.from && ls.sheet <= t.to);
+  if (midSet) return { kind: 'review', reason: `The sheet says ${label(midSet)}, which starts partway through the ${t.level} ${t.from}–${t.to} packet KSIS planned for ${fmt(date)}`, noMatch: true };
+  return {
+    kind: 'review',
+    reason: `KSIS planned ${t.level || '—'} ${t.from ?? '?'}–${t.to ?? '?'} for ${fmt(date)}, and no nearby day has ${input.levelSheets.map(label).join(' or ')}`,
+    noMatch: true,
+  };
+}
+
+function days(from: string, to: string): number {
+  return Math.round((Date.parse(`${to}T00:00:00Z`) - Date.parse(`${from}T00:00:00Z`)) / 86_400_000);
+}
+
+type Fit = { kind: 'fit'; scores: KsisScore[]; warnings: string[] };
+type NoFit = Extract<EntryPlan, { kind: 'review' }>;
+
+/** The grades one reading of the marks gives for a packet of `planned` sheets — or why it does not fit. */
+function scoresFor(marks: ParsedMarks, available: number, target: CardRow, start: number, date: string): Fit | NoFit {
+  if (marks.kind === 'unreadable') return { kind: 'review', reason: marks.reason };
+  if (marks.kind === 'none') return { kind: 'review', reason: 'No scores were written for this row' };
+  const warnings: string[] = [];
+  const tokens = marks.tokens;
+  const runs = tokens.filter((t) => t === 'run').length;
+  const fixed = tokens.length - runs;
+  // How many sheets the marks cover: a written "(n)", or else the rest of the packet when a line fills it.
+  const total = marks.count ?? (runs ? available : fixed);
+  if (runs > 1) return { kind: 'review', reason: 'More than one straight line in the marks — cannot tell how many sheets each covers' };
+  let scores: KsisScore[];
+  if (runs === 1) {
+    const span = total - fixed;
+    if (span < 1) return { kind: 'review', reason: `The marks already cover ${fixed} sheets, so the straight line covers none — check the paper` };
+    scores = tokens.flatMap((t) => (t === 'run' ? Array<KsisScore>(span).fill('***') : [t]));
+    if (fixed === 0) warnings.push(`One line through the box — ${span} sheets recorded as correct`);
+    else warnings.push(`Straight line read as ${span} correct sheet${span === 1 ? '' : 's'}`);
+  } else {
+    scores = tokens as KsisScore[];
+  }
+  if (scores.length > available) {
+    return { kind: 'review', reason: `${scores.length} sheets marked from sheet ${start}, but the packet KSIS planned for ${fmt(date)} ends at ${target.to}` };
+  }
+  if (scores.length < available) warnings.push(`${scores.length} of ${available} sheets marked (${start}–${start + scores.length - 1}); the rest left blank`);
+  return { kind: 'fit', scores, warnings };
+}
+
+/** KSIS shows "100" for the 100% button and "***" for a perfect first attempt. */
+export function normaliseScore(v: string | number | null | undefined): KsisScore | null {
+  if (v == null) return null;
+  const s = String(v).trim().replace('%', '');
+  if (!s) return null;
+  // Anything outside KSIS's button values is still "something is there": it stops a
+  // write rather than being overwritten.
+  return s as KsisScore;
+}
+
+function label(ls: LevelSheet): string {
+  return `${ls.level}${ls.level ? ' ' : 'sheet '}${ls.sheet}`;
+}
+
+function fmt(iso: string): string {
+  const [, m, d] = iso.split('-');
+  return `${Number(m)}/${Number(d)}`;
+}
