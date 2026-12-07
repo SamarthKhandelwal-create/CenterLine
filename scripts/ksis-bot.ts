@@ -106,11 +106,21 @@ class Stopped extends Error {}
 // ─── CenterLine ──────────────────────────────────────────────────────────────────
 
 async function api<T>(path: string, body?: unknown): Promise<T> {
-  const res = await fetch(`${APP}${path}`, {
-    method: body === undefined ? 'GET' : 'POST',
-    headers: { authorization: `Bearer ${SECRET}`, 'content-type': 'application/json' },
-    body: body === undefined ? undefined : JSON.stringify(body),
-  });
+  // A brief outage (the server restarting, Wi-Fi dropping) is retried before giving up.
+  let res: Response | null = null;
+  for (let attempt = 0; ; attempt++) {
+    try {
+      res = await fetch(`${APP}${path}`, {
+        method: body === undefined ? 'GET' : 'POST',
+        headers: { authorization: `Bearer ${SECRET}`, 'content-type': 'application/json' },
+        body: body === undefined ? undefined : JSON.stringify(body),
+      });
+      if (res.status < 500 || attempt >= 5) break;
+    } catch (err) {
+      if (attempt >= 5) throw err;
+    }
+    await new Promise((r) => setTimeout(r, 2000 * (attempt + 1)));
+  }
   const json = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(`CenterLine ${path}: ${res.status} ${JSON.stringify(json)}`);
   return json as T;

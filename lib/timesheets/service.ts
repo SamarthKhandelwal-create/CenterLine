@@ -436,6 +436,20 @@ export async function processUpload(uploadId: string): Promise<void> {
   type NewRow = typeof timesheetRow.$inferInsert & { issues: string[]; status: string };
   const toInsert: NewRow[] = [];
 
+  // A page without a readable date takes the nearest dated page's date (the earlier one
+  // first): a scan's pages are in order, and the upload day is usually not a class day.
+  const yearOf = Number(upload.classDate.slice(0, 4));
+  const ownDates = results.map((res) =>
+    res.ok ? (parseWrittenDate(res.page.dateWritten, yearOf) ?? (res.second ? parseWrittenDate(res.second.dateWritten, yearOf) : null)) : null,
+  );
+  const nearestDate = (i: number): string | null => {
+    for (let k = 1; k < ownDates.length; k++) {
+      if (ownDates[i - k]) return ownDates[i - k]!;
+      if (ownDates[i + k]) return ownDates[i + k]!;
+    }
+    return null;
+  };
+
   results.forEach((res, i) => {
     if (!res.ok) {
       failed.push(`page ${i + 1}: ${res.error}`);
@@ -447,7 +461,7 @@ export async function processUpload(uploadId: string): Promise<void> {
     datesWritten.push(res.page.dateWritten);
     // A scan can hold several days; each page is entered against its own date.
     const year = Number(upload.classDate.slice(0, 4));
-    const pageDate = parseWrittenDate(res.page.dateWritten, year) ?? (res.second ? parseWrittenDate(res.second.dateWritten, year) : null);
+    const pageDate = parseWrittenDate(res.page.dateWritten, year) ?? (res.second ? parseWrittenDate(res.second.dateWritten, year) : null) ?? nearestDate(i);
     const kept = res.page.rows.filter((raw) => raw.name.trim() || raw.levelSheet.trim() || raw.marks.trim());
     const partners = res.second ? alignReadings(kept, res.second.rows) : kept.map(() => null);
     kept.forEach((raw, k) => {
@@ -1083,6 +1097,26 @@ async function addRemainderRow(row: TimesheetRow, rest: { levelSheet: string; da
   if (copy) await reclassify(copy, {}, 'carried_over', `The sheets after the end of the previous packet, carried on to ${rest.levelSheet} on ${rest.date}`, 'KSIS bot');
 }
 
+/** Rows from pages with no readable date get the nearest dated page's date (scans read before that rule). */
+async function dateUndatedPages(centreId: string) {
+  const rows = await db.select({ id: timesheetRow.id, uploadId: timesheetRow.uploadId, page: timesheetRow.page, classDate: timesheetRow.classDate }).from(timesheetRow).where(eq(timesheetRow.centreId, centreId));
+  const byUpload = new Map<string, Map<number, string | null>>();
+  for (const r of rows) {
+    const pages = byUpload.get(r.uploadId) ?? new Map<number, string | null>();
+    if (!pages.has(r.page) || (r.classDate && !pages.get(r.page))) pages.set(r.page, r.classDate);
+    byUpload.set(r.uploadId, pages);
+  }
+  for (const [uploadId, pages] of byUpload) {
+    const nums = [...pages.keys()].sort((a, b) => a - b);
+    for (const p of nums) {
+      if (pages.get(p)) continue;
+      let date: string | null = null;
+      for (let k = 1; k <= nums.length && !date; k++) date = pages.get(p - k) || pages.get(p + k) || null;
+      if (date) await db.update(timesheetRow).set({ classDate: date }).where(and(eq(timesheetRow.uploadId, uploadId), eq(timesheetRow.page, p)));
+    }
+  }
+}
+
 /**
  * A page's real date, learned from KSIS: when most of the rows already entered from one
  * page landed on the same day (at least three, and at least 60% of them), that day is
@@ -1132,6 +1166,7 @@ export async function inferPageDates(centreId: string, uploadId?: string, actor 
  * since keep their state. Returns how many were queued.
  */
 export async function retryKsisHeld(centreId: string, actor: string): Promise<number> {
+  await dateUndatedPages(centreId);
   await inferPageDates(centreId, undefined, actor);
   // Held for review, moved to Not in KSIS, or set aside as a practice packet — each by
   // the KSIS check (it left its plan on the row), never by a person.
