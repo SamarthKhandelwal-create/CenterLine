@@ -186,7 +186,17 @@ export default async function TimesheetsHelpPage() {
           <li>
             Install <strong>Node.js (LTS)</strong> from nodejs.org.
           </li>
-          <li>Download CenterLine (Code → Download ZIP on GitHub) and unzip it somewhere permanent, such as Documents.</li>
+          <li>
+            Download CenterLine from GitHub —{' '}
+            <a href="https://github.com/SamarthKhandelwal-create/CenterLine/archive/refs/heads/main.zip" className="underline underline-offset-4">
+              download the ZIP
+            </a>{' '}
+            (or open{' '}
+            <a href="https://github.com/SamarthKhandelwal-create/CenterLine" className="underline underline-offset-4">
+              the CenterLine repository
+            </a>{' '}
+            and choose Code → Download ZIP) — and unzip it somewhere permanent, such as Documents.
+          </li>
           <li>
             <strong>Windows:</strong> open the folder, then <code>scripts\helper</code>, and double-click{' '}
             <code>install-windows.cmd</code>. <strong>Mac:</strong> run <code>bash scripts/helper/install-mac.sh</code>.
