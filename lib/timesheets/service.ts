@@ -958,7 +958,7 @@ export type BotResult = {
    * The score card settled it without a person: no similar student has this packet
    * (not in KSIS), or a certain student's level is not planned (a practice packet).
    */
-  resolution?: 'not_in_ksis' | 'practice';
+  resolution?: 'not_in_ksis' | 'practice' | 'discontinued';
   plan: EntryPlan;
   /** Present when grades were written: exactly what changed, and the card beforehand. */
   change?: { cardRow: number; cardDate: string; cells: { col: number; before: string | null; after: string }[]; backup: unknown };
@@ -1005,6 +1005,12 @@ export async function recordBotResult(centreId: string, r: BotResult): Promise<{
     if (u) {
       await syncUnmatched(u);
       await addVersion(db, u, 'ksis_held', 'Moved to Not in KSIS: no similar student has this packet planned', 'KSIS bot');
+    }
+  } else if (r.plan.kind === 'review' && r.resolution === 'discontinued') {
+    const [u] = await set({ status: 'unmatched', issues: [`Discontinued: ${row.studentName ?? 'this student'}'s KSIS score card is locked`], ksisPlan: r.plan });
+    if (u) {
+      await syncUnmatched(u);
+      await addVersion(db, u, 'ksis_held', 'Moved to Not in KSIS: the student is discontinued (KSIS keeps the card locked)', 'KSIS bot');
     }
   } else if (r.plan.kind === 'review' && r.resolution === 'practice') {
     const [u] = await set({ status: 'ignored', warnings: [...(row.warnings as string[]), `Practice packet: ${r.plan.reason}`], ksisPlan: r.plan });
@@ -1089,6 +1095,22 @@ export async function retryKsisHeld(centreId: string, actor: string): Promise<nu
     .where(and(eq(timesheetRow.centreId, centreId), inArray(timesheetRow.status, ['needs_review', 'unmatched', 'ignored'])));
   let n = 0;
   for (const row of held) {
+    const issues = row.issues as string[];
+    // Discontinued students stay where they are; a card held as locked before that rule
+    // existed is moved to Not in KSIS now.
+    if (issues.some((i) => i.startsWith('Discontinued'))) continue;
+    if (row.status === 'needs_review' && issues.some((i) => i.includes('greyed out for this card'))) {
+      const [u] = await db
+        .update(timesheetRow)
+        .set({ status: 'unmatched', issues: [`Discontinued: ${row.studentName ?? 'this student'}'s KSIS score card is locked`], updatedAt: new Date() })
+        .where(eq(timesheetRow.id, row.id))
+        .returning();
+      if (u) {
+        await syncUnmatched(u);
+        await addVersion(db, u, 'ksis_held', 'Moved to Not in KSIS: the student is discontinued (KSIS keeps the card locked)', actor);
+      }
+      continue;
+    }
     const plan = row.ksisPlan as { kind?: string } | null;
     if (plan?.kind !== 'review') continue;
     if (!row.studentGuid && row.confirm !== 'plan') continue;

@@ -839,7 +839,14 @@ async function handleRow(page: Page, original: QueueItem): Promise<'written' | '
       enabled = await button.isEnabled().catch(() => false);
       if (!enabled) await page.waitForTimeout(500);
     }
-    if (!enabled) return giveUp(`KSIS has the ${BUTTON_TEXT[cell.value]} button greyed out for this card (it is not letting this score card be edited)`);
+    if (!enabled) {
+      // A card KSIS will not let anyone edit belongs to a discontinued student: nothing
+      // was typed; the row goes to Not in KSIS instead of to the instructor.
+      await leaveWithoutSaving(page);
+      await api('/api/ksis/result', { centreId: CENTRE, rowId: item.rowId, mode, plan: { kind: 'review', reason: 'KSIS keeps this score card locked: the student is discontinued' }, resolution: 'discontinued', confirmed });
+      await report({ log: `${who}: discontinued in KSIS (card locked) — moved to Not in KSIS, nothing typed` });
+      return 'held';
+    }
     await button.click();
     await page.waitForTimeout(250);
     steps.push(`box ${cell.col} ← ${BUTTON_TEXT[cell.value]}: ${await rowScores()}`);

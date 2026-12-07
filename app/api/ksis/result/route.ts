@@ -12,7 +12,7 @@ const Body = z.object({
   rowId: z.uuid(),
   mode: z.enum(['check', 'enter']),
   confirmed: z.object({ studentGuid: z.string(), classId: z.string(), studentName: z.string() }).optional(),
-  resolution: z.enum(['not_in_ksis', 'practice']).optional(),
+  resolution: z.enum(['not_in_ksis', 'practice', 'discontinued']).optional(),
   plan: z.object({ kind: z.enum(['write', 'already_entered', 'review']) }).passthrough(),
   change: z.object({ cardRow: z.number().int(), cardDate: z.string(), cells: z.array(Cell).min(1), backup: z.unknown() }).optional(),
   error: z.string().optional(),
