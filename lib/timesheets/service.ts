@@ -1042,6 +1042,8 @@ export async function recordBotResult(centreId: string, r: BotResult): Promise<{
     }
     if (u) await addVersion(db, u, 'ksis_entered', status === 'entered' ? `Entered in KSIS: ${describePlan(r.plan)}` : describePlan(r.plan), 'KSIS bot');
     if (u && r.plan.kind === 'write' && r.plan.remainder) await addRemainderRow(u, r.plan.remainder);
+    // Each entry is evidence for its page's real date.
+    if (u) await inferPageDates(centreId, u.uploadId, 'KSIS bot');
   }
   return { ok: true };
 }
@@ -1082,11 +1084,55 @@ async function addRemainderRow(row: TimesheetRow, rest: { levelSheet: string; da
 }
 
 /**
+ * A page's real date, learned from KSIS: when most of the rows already entered from one
+ * page landed on the same day (at least three, and at least 60% of them), that day is
+ * the page's date — an undated page, or a misread Date box. The page's held rows are
+ * re-dated and queued again. Returns how many rows were queued.
+ */
+export async function inferPageDates(centreId: string, uploadId?: string, actor = 'CenterLine'): Promise<number> {
+  const rows = await db
+    .select()
+    .from(timesheetRow)
+    .where(uploadId ? and(eq(timesheetRow.centreId, centreId), eq(timesheetRow.uploadId, uploadId)) : eq(timesheetRow.centreId, centreId));
+  const pages = new Map<string, TimesheetRow[]>();
+  for (const r of rows) pages.set(`${r.uploadId}:${r.page}`, [...(pages.get(`${r.uploadId}:${r.page}`) ?? []), r]);
+  let queued = 0;
+  for (const group of pages.values()) {
+    const entered = group.filter((r) => (r.status === 'entered' || r.status === 'already_entered') && (r.ksisPlan as { date?: string } | null)?.date);
+    if (entered.length < 3) continue;
+    const tally = new Map<string, number>();
+    for (const r of entered) {
+      const d = (r.ksisPlan as { date: string }).date;
+      tally.set(d, (tally.get(d) ?? 0) + 1);
+    }
+    const [top, n] = [...tally.entries()].sort((a, b) => b[1] - a[1])[0]!;
+    if (n < 3 || n < entered.length * 0.6) continue;
+    for (const r of group) {
+      if (r.classDate === top || r.targetDate) continue;
+      const plan = r.ksisPlan as { kind?: string } | null;
+      const retry = r.status === 'needs_review' && plan?.kind === 'review' && (r.studentGuid || r.confirm === 'plan');
+      if (!retry && r.status !== 'ready') continue;
+      const [u] = await db
+        .update(timesheetRow)
+        .set({ classDate: top, status: 'ready', issues: [], ksisPlan: null, updatedAt: new Date() })
+        .where(eq(timesheetRow.id, r.id))
+        .returning();
+      if (u) {
+        await addVersion(db, u, 'redated', `Page date taken from KSIS: ${n} of ${entered.length} rows on this page went in on ${top}`, actor);
+        queued++;
+      }
+    }
+  }
+  return queued;
+}
+
+/**
  * Puts rows the KSIS check held back in the queue again, to be judged under the current
  * rules (after the rules improve, or KSIS's plan changed). Rows a person has edited
  * since keep their state. Returns how many were queued.
  */
 export async function retryKsisHeld(centreId: string, actor: string): Promise<number> {
+  await inferPageDates(centreId, undefined, actor);
   // Held for review, moved to Not in KSIS, or set aside as a practice packet — each by
   // the KSIS check (it left its plan on the row), never by a person.
   const held = await db

@@ -30,6 +30,7 @@ async function run(uploadId: string, fn: (centreId: string, actor: string) => Pr
   await autoEnter(centre, user.name);
   revalidatePath(`/timesheets/${uploadId}`);
   revalidatePath('/timesheets');
+  revalidatePath('/timesheets/history');
   return {};
 }
 

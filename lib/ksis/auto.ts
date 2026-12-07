@@ -2,7 +2,7 @@ import 'server-only';
 import { headers } from 'next/headers';
 import { and, count, eq } from 'drizzle-orm';
 import { db } from '@/db';
-import { ksisStudent, timesheetRow } from '@/db/schema';
+import { ksisChange, ksisStudent, timesheetRow } from '@/db/schema';
 import { currentJob, isLive, startSession } from './jobs';
 
 /**
@@ -21,7 +21,12 @@ export async function autoEnter(centre: { id: string; name: string }, startedBy:
     // A centre with no KSIS student list yet also needs a session: it reads the list
     // first, which is what makes its rows ready at all.
     const [known] = await db.select({ n: count() }).from(ksisStudent).where(eq(ksisStudent.centreId, centre.id));
-    if (!ready?.n && known?.n) return;
+    // Undos waiting in KSIS history are work too.
+    const [undos] = await db
+      .select({ n: count() })
+      .from(ksisChange)
+      .where(and(eq(ksisChange.centreId, centre.id), eq(ksisChange.status, 'undo_requested')));
+    if (!ready?.n && !undos?.n && known?.n) return;
     const job = await currentJob(centre.id);
     if (job && isLive(job)) return;
     const h = await headers();

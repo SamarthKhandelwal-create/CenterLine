@@ -70,6 +70,9 @@ export default async function TimesheetsPage() {
           <Link href="/timesheets/unmatched" className="underline underline-offset-4">
             Not in KSIS ({unmatched?.n ?? 0})
           </Link>
+          <Link href="/timesheets/history" className="underline underline-offset-4">
+            KSIS history
+          </Link>
         </div>
       </div>
 
