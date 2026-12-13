@@ -1208,7 +1208,7 @@ async function session() {
       if (windowClosed) throw new Stopped('The KSIS window was closed.');
       if (await report({})) throw new Stopped('Stopped from CenterLine.');
 
-      const queue = await api<{ items: QueueItem[]; undos: UndoItem[] }>(`/api/ksis/queue?centreId=${CENTRE}`);
+      const queue = await api<{ items: QueueItem[]; undos: UndoItem[] }>(`/api/ksis/queue?centreId=${CENTRE}&extras=1`);
       const mine = (name: string) => !ONLY_STUDENT || name.toLowerCase().includes(ONLY_STUDENT);
       const items = queue.items.filter((i) => mine(i.studentName));
       const undos = queue.undos.filter((u) => mine(u.studentName));

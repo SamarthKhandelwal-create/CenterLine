@@ -72,6 +72,12 @@ describe('backfill of time and comment for rows already in KSIS', () => {
     expect(byId.has(unclear.id)).toBe(false);
   });
 
+  it('never sends extras-only items to an older bot that did not ask for them', async () => {
+    const r = await row({ time: '25' });
+    expect((await buildQueue(centreId, false)).items.some((i) => i.rowId === r.id)).toBe(false);
+    expect((await buildQueue(centreId, true)).items.some((i) => i.rowId === r.id)).toBe(true);
+  });
+
   it('leaves out a row whose grades are waiting to be undone', async () => {
     const r = await row({ time: '25' });
     await db.insert(schema.ksisChange).values({ centreId, rowId: r.id, studentGuid: 'guid-ava', classId: 'class-1', studentName: 'Ava Stone', subject: 'M', cardDate: '2026-12-02', cardRow: 5, cells: [], backup: {}, status: 'undo_requested' });

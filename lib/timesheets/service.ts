@@ -955,7 +955,12 @@ export function extrasOf(row: Pick<TimesheetRow, 'raw' | 'secondRead' | 'time'>)
   return sheetExtras({ edited: row.time, time: raw.time, comment: raw.comment, unclear: raw.unclear, second });
 }
 
-export async function buildQueue(centreId: string): Promise<{ items: QueueItem[]; undos: UndoItem[] }> {
+/**
+ * `withExtras`: the bot asking knows how to add a time and comment on their own (it
+ * sends ?extras=1). An older bot is never sent "extras only" items, which it would
+ * mistake for rows to enter.
+ */
+export async function buildQueue(centreId: string, withExtras = true): Promise<{ items: QueueItem[]; undos: UndoItem[] }> {
   const rows = await db
     .select({ row: timesheetRow, classDate: timesheetUpload.classDate })
     .from(timesheetRow)
@@ -1040,7 +1045,7 @@ export async function buildQueue(centreId: string): Promise<{ items: QueueItem[]
     });
   }
 
-  items.push(...(await extrasBackfill(centreId)));
+  if (withExtras) items.push(...(await extrasBackfill(centreId)));
 
   const changes = await db.select().from(ksisChange).where(and(eq(ksisChange.centreId, centreId), eq(ksisChange.status, 'undo_requested')));
   const undos: UndoItem[] = changes.map((c) => ({
