@@ -9,6 +9,7 @@ import { loadRoster, fieldsOf } from '@/lib/timesheets/service';
 import type { ExtractedRow } from '@/lib/timesheets/extract';
 import type { Candidate } from '@/lib/timesheets/classify';
 import { KsisPanel } from '../ksis-panel';
+import { DeleteScanButton } from './delete-scan-button';
 import { ClassDateForm, RowCard, type ChangeView, type RowView, type VersionView } from './row-card';
 
 export const dynamic = 'force-dynamic';
@@ -167,6 +168,7 @@ export default async function TimesheetUploadPage({ params }: { params: Promise<
               Not in KSIS (CSV)
             </a>
           </div>
+          {count('entered') === 0 && views.every((v) => !v.change) && <DeleteScanButton uploadId={upload.id} fileName={upload.fileName} />}
         </div>
       </div>
 

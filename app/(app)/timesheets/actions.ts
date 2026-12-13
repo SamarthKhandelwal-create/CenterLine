@@ -1,9 +1,9 @@
 'use server';
 
 import { revalidatePath } from 'next/cache';
-import { and, eq } from 'drizzle-orm';
+import { and, eq, inArray } from 'drizzle-orm';
 import { db } from '@/db';
-import { ksisAlias, timesheetUpload } from '@/db/schema';
+import { ksisAlias, ksisChange, timesheetRow, timesheetUpload } from '@/db/schema';
 import { requireInstructor } from '@/lib/auth/current-user';
 import { autoEnter } from '@/lib/ksis/auto';
 import { applyNote, cancelUndo, editRow, requestUndo, revertRow, saveNicknames, saveNonStudents, saveTransfers, setIgnored, type RowEdit } from '@/lib/timesheets/service';
@@ -31,6 +31,32 @@ async function run(uploadId: string, fn: (centreId: string, actor: string) => Pr
   revalidatePath(`/timesheets/${uploadId}`);
   revalidatePath('/timesheets');
   revalidatePath('/timesheets/history');
+  return {};
+}
+
+/**
+ * Deletes a scan and its rows (a sheet read into the wrong centre, or uploaded twice).
+ * Refused once anything from it went into KSIS: that history is what Undo works from.
+ */
+export async function deleteScan(uploadId: string): Promise<Result> {
+  const { centre } = await requireInstructor();
+  const [upload] = await db
+    .select({ id: timesheetUpload.id })
+    .from(timesheetUpload)
+    .where(and(eq(timesheetUpload.id, uploadId), eq(timesheetUpload.centreId, centre.id)));
+  if (!upload) return { error: 'That scan is not in this centre.' };
+  const rows = db.select({ id: timesheetRow.id }).from(timesheetRow).where(eq(timesheetRow.uploadId, uploadId));
+  const [inKsis] = await db.select({ id: ksisChange.id }).from(ksisChange).where(inArray(ksisChange.rowId, rows)).limit(1);
+  const [entered] = await db
+    .select({ id: timesheetRow.id })
+    .from(timesheetRow)
+    .where(and(eq(timesheetRow.uploadId, uploadId), eq(timesheetRow.status, 'entered')))
+    .limit(1);
+  if (inKsis || entered) return { error: 'Some rows from this scan are already in KSIS, so it cannot be deleted.' };
+  // Rows, versions and the Not in KSIS list go with it (foreign keys cascade).
+  await db.delete(timesheetUpload).where(eq(timesheetUpload.id, uploadId));
+  revalidatePath('/timesheets');
+  revalidatePath('/timesheets/unmatched');
   return {};
 }
 
