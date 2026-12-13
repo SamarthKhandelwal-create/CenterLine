@@ -439,6 +439,8 @@ describe('time and comment from the sheet', () => {
   it('skips a blank or dashed time without a note', () => {
     expect(sheetExtras({ time: '', comment: '' })).toEqual({ time: null, comment: null, notes: [] });
     expect(sheetExtras({ time: '-', comment: '' })).toEqual({ time: null, comment: null, notes: [] });
+    expect(sheetExtras({ time: 'NT', comment: '' })).toEqual({ time: null, comment: null, notes: [] });
+    expect(sheetExtras({ time: 'n/t', comment: '' })).toEqual({ time: null, comment: null, notes: [] });
   });
 
   it('does not write a time that is unclear, unreadable or disputed, and never holds the row for it', () => {

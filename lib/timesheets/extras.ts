@@ -14,6 +14,8 @@ import { parseMinutes } from './notation';
 
 /** Longest comment put into KSIS. Longer ones are cut at a word and end in "...". */
 export const MAX_COMMENT = 120;
+/** "NT" / "N/T": the assistant's way of writing "no time". Skipped like a blank. */
+const NO_TIME = /^n\s*\/?\s*t\.?$/i;
 /** A Time above this is a misreading (a class is about an hour), not minutes. */
 const MAX_MINUTES = 240;
 
@@ -40,9 +42,9 @@ export function sheetExtras(args: {
     if (m != null && Number.isInteger(m) && m > 0 && m <= MAX_MINUTES) time = m;
     else if (m != null) notes.push(`Time "${args.edited}" is not a number of minutes, so it was not entered`);
   } else {
-    const m = parseMinutes(args.time);
+    const m = NO_TIME.test((args.time ?? '').trim()) ? null : parseMinutes(args.time);
     if (m == null) {
-      // Blank or "-": nothing to enter.
+      // Blank, "-" or "NT" (no time): nothing to enter.
     } else if ((args.unclear ?? []).includes('time')) {
       notes.push(`Time read as "${args.time}" but marked unclear, so it was not entered`);
     } else if (!Number.isInteger(m) || m <= 0 || m > MAX_MINUTES) {
