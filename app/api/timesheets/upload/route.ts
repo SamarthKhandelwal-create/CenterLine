@@ -1,4 +1,4 @@
-import { NextResponse } from 'next/server';
+import { NextResponse, after } from 'next/server';
 import { randomUUID } from 'node:crypto';
 import { and, eq, sql } from 'drizzle-orm';
 import { db } from '@/db';
@@ -7,8 +7,8 @@ import { requireInstructor } from '@/lib/auth/current-user';
 import { localDateString } from '@/lib/time/centre-time';
 import { timesheetModel } from '@/lib/timesheets/extract';
 import { appendPdfFile, readPdf, savePdf, startPdf } from '@/lib/timesheets/pdf-store';
-import { parseWrittenDate, processUpload } from '@/lib/timesheets/service';
-import { autoEnter } from '@/lib/ksis/auto';
+import { assistFromComments, parseWrittenDate, processUpload } from '@/lib/timesheets/service';
+import { autoEnter, requestOrigin } from '@/lib/ksis/auto';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -120,5 +120,11 @@ export async function POST(request: Request) {
   }
   // Straight into KSIS: no check step, no button.
   await autoEnter(centre, user.name);
+  // Held rows whose sheet has a comment get one look at it, after the answer is sent:
+  // it can never slow down or fail the upload. Rows it makes ready go into KSIS too.
+  const origin = await requestOrigin();
+  after(async () => {
+    if ((await assistFromComments(centre.id)) > 0) await autoEnter(centre, user.name, origin);
+  });
   return NextResponse.json({ id: uploadId });
 }

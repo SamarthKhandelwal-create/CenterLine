@@ -427,3 +427,76 @@ describe('part of a packet with correct sheets', () => {
     expect(plan.kind === 'write' && plan.cells.map((c) => c.value)).toEqual(['***', '***', '90', '***', '***']);
   });
 });
+
+import { cleanComment, MAX_COMMENT, planExtras, sheetExtras } from '@/lib/timesheets/extras';
+
+describe('time and comment from the sheet', () => {
+  it('takes a clear time in minutes and the comment', () => {
+    expect(sheetExtras({ time: '25', comment: '  did well today ' })).toEqual({ time: 25, comment: 'did well today', notes: [] });
+    expect(sheetExtras({ time: '30 mins', comment: '' })).toEqual({ time: 30, comment: null, notes: [] });
+  });
+
+  it('skips a blank or dashed time without a note', () => {
+    expect(sheetExtras({ time: '', comment: '' })).toEqual({ time: null, comment: null, notes: [] });
+    expect(sheetExtras({ time: '-', comment: '' })).toEqual({ time: null, comment: null, notes: [] });
+    expect(sheetExtras({ time: 'NT', comment: '' })).toEqual({ time: null, comment: null, notes: [] });
+    expect(sheetExtras({ time: 'n/t', comment: '' })).toEqual({ time: null, comment: null, notes: [] });
+  });
+
+  it('does not write a time that is unclear, unreadable or disputed, and never holds the row for it', () => {
+    const unclear = sheetExtras({ time: '25', comment: '', unclear: ['time'] });
+    expect(unclear.time).toBeNull();
+    expect(unclear.notes[0]).toMatch(/unclear/);
+    expect(sheetExtras({ time: 'abt 20', comment: '' }).time).toBeNull();
+    expect(sheetExtras({ time: '900', comment: '' }).time).toBeNull();
+    expect(sheetExtras({ time: '0', comment: '' }).time).toBeNull();
+    const disputed = sheetExtras({ time: '25', comment: '', second: { time: '35' } });
+    expect(disputed.time).toBeNull();
+    expect(disputed.notes[0]).toMatch(/differ/);
+    expect(sheetExtras({ time: '25', comment: '', second: { time: '25' } }).time).toBe(25);
+  });
+
+  it('trusts a time the instructor typed over both readings', () => {
+    expect(sheetExtras({ edited: '40', time: '25', comment: '', unclear: ['time'], second: { time: '35' } }).time).toBe(40);
+  });
+
+  it('cleans a comment for the grid: one line, no formula sign, capped', () => {
+    expect(cleanComment('line one\nline two')).toBe('line one line two');
+    expect(cleanComment('=SUM(A1)')).toBe('SUM(A1)');
+    expect(cleanComment('   ')).toBeNull();
+    const long = cleanComment('word '.repeat(60))!;
+    expect(long.length).toBeLessThanOrEqual(MAX_COMMENT);
+    expect(long.endsWith('...')).toBe(true);
+  });
+});
+
+describe('planExtras (KSIS wins)', () => {
+  const day = { date: '2026-12-02' };
+
+  it('writes the time when KSIS shows 0 or nothing', () => {
+    expect(planExtras({ ...day, time: 0 }, { time: 25, comment: null })).toEqual({ time: 25, warnings: [] });
+    expect(planExtras({ ...day, time: null }, { time: 25, comment: null })).toEqual({ time: 25, warnings: [] });
+    expect(planExtras({ ...day }, { time: 25, comment: null })).toEqual({ time: 25, warnings: [] });
+  });
+
+  it('keeps a different time already in KSIS, with a warning', () => {
+    const p = planExtras({ ...day, time: 30 }, { time: 25, comment: null });
+    expect(p.time).toBeUndefined();
+    expect(p.warnings[0]).toMatch(/KSIS already had 30 min for 12\/2; kept KSIS's time/);
+  });
+
+  it('does nothing, quietly, when KSIS already has the same time and comment', () => {
+    expect(planExtras({ ...day, time: 25, comment: 'tired' }, { time: 25, comment: 'tired' })).toEqual({ warnings: [] });
+  });
+
+  it('writes the comment only into an empty Comments cell, never appending', () => {
+    expect(planExtras({ ...day, comment: null }, { time: null, comment: 'tired' })).toEqual({ comment: 'tired', warnings: [] });
+    const p = planExtras({ ...day, comment: 'Parent called' }, { time: null, comment: 'tired' });
+    expect(p.comment).toBeUndefined();
+    expect(p.warnings[0]).toMatch(/already had a comment/);
+  });
+
+  it('has nothing to plan when the sheet has neither', () => {
+    expect(planExtras({ ...day, time: 0, comment: null }, { time: null, comment: null })).toEqual({ warnings: [] });
+  });
+});

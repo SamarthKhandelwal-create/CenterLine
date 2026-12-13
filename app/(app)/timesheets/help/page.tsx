@@ -33,8 +33,9 @@ export default async function TimesheetsHelpPage() {
           is not sure about are shown to you with the reason; once you fix one, it goes in too.
         </p>
         <p>
-          It only ever enters <strong>grades</strong> — the score boxes on a day&apos;s row of the Score Card. It never
-          changes times, comments, levels, study plans, Report B or student records.
+          It enters three things on a day&apos;s row of the Score Card: the <strong>grades</strong> (the score boxes),
+          the <strong>Time</strong> in minutes, and the assistant&apos;s <strong>Comments</strong> — each only into an
+          empty box. It never changes levels, study plans, Report B or student records.
         </p>
         <p>Only the instructor account can see or use any of this. Assistants do not have the Time sheets tab.</p>
       </Section>
@@ -86,6 +87,19 @@ export default async function TimesheetsHelpPage() {
             <strong>Is the box empty?</strong> A grade already in KSIS is never overwritten.
           </li>
         </ol>
+        <p>
+          With the grades, the sheet&apos;s <strong>Time</strong> and <strong>Comments</strong> go on the same day&apos;s
+          row, but only into empty boxes (KSIS shows an empty Time as 0). A time KSIS already has stays as it is, and the
+          row notes the difference; an existing KSIS comment is never added to or replaced. A time that could not be read
+          clearly is simply left out. Time and comments never hold a row back: if either causes any trouble, the grades
+          go in without them and the row says why.
+        </p>
+        <p>
+          The sheet&apos;s comment also helps with held rows. When a row is held and the assistant wrote something like
+          “did the 12/1 packet”, “practice packet” or “this is Omar”, CenterLine reads it once, as if you had written it
+          as a note (section 4), and the row is checked again. Comments about anything else (“great focus today”) change
+          nothing. Each row&apos;s History shows what was read and done.
+        </p>
         <p>
           A student doing <strong>more than one packet</strong> in a day is fine, and so is a{' '}
           <strong>homework packet graded in class</strong>: each packet goes on the row KSIS planned it for, as long as
@@ -205,7 +219,12 @@ export default async function TimesheetsHelpPage() {
             When it asks, paste the CenterLine address and the <strong>KSIS helper secret</strong> (the{' '}
             <code>KSIS_BOT_SECRET</code> setting of the website).
           </li>
-          <li>The first time KSIS opens, sign in there once. From then on the helper starts whenever the computer does.</li>
+          <li>
+            The installer puts a <strong>CenterLine KSIS helper</strong> shortcut on the Desktop and starts the helper.
+            After the computer restarts, double-click that shortcut to start it again (it does nothing if it is already
+            running).
+          </li>
+          <li>The first time KSIS opens, sign in there once. It remembers you after that.</li>
         </ol>
         <p>
           The computer has to be on and awake for grades to go in. If nobody picks a session up, the KSIS box says so
@@ -237,7 +256,10 @@ export default async function TimesheetsHelpPage() {
           length, starting anywhere in a packet, are fine, and so is the same packet repeated on different days. When
           KSIS already holds a different grade, KSIS wins and nothing is changed.
         </p>
-        <p>The Time column and the Oral Reading column are read for your reference but are never entered into KSIS.</p>
+        <p>
+          The Time column (minutes, such as 25) and the Comments column are entered into KSIS too, as described in section
+          3. The Oral Reading column is ignored.
+        </p>
       </Section>
 
       <Section id="undo" title="7. Fixing mistakes: history, revert and undo">
@@ -253,7 +275,7 @@ export default async function TimesheetsHelpPage() {
           <li>
             <strong>Undo in KSIS</strong> (on an entered row) takes those grades back out of KSIS. It happens the next
             time you press Enter into KSIS. The bot clears only the boxes it filled, and only if nobody has changed them
-            since. The row then comes back to Needs you so you can correct it or ignore it.
+            since — the grades, and the time and comment it typed if KSIS still shows them as it left them. The row then comes back to Needs you so you can correct it or ignore it.
           </li>
           <li>
             <strong>Remembered spellings</strong> on the main Time sheets page lists every spelling CenterLine has
@@ -269,7 +291,7 @@ export default async function TimesheetsHelpPage() {
       <Section id="safety" title="8. What protects KSIS">
         <ul className="list-disc space-y-1 pl-5">
           <li>You sign in to KSIS yourself, in the bot&apos;s own window. CenterLine never sees or stores the password; the window only keeps KSIS&apos;s own sign-in.</li>
-          <li>Only grade boxes are ever changed. If anything else on the Score Card would change, the bot leaves the page without saving.</li>
+          <li>Only one day&apos;s grade boxes, Time and Comments are ever changed, and only when empty. If anything else on the Score Card would change, the bot leaves the page without saving.</li>
           <li>Every KSIS request that would change something is blocked, except the single Save for that student.</li>
           <li>Before touching a Score Card it saves a full copy of it. After saving, it reopens the card and checks that only the planned grades changed.</li>
           <li>At the first surprise of any kind the whole session stops for safety and nothing else is touched. The KSIS box says what happened.</li>
@@ -286,6 +308,8 @@ export default async function TimesheetsHelpPage() {
             ['Everything says “check the reporting month”', 'KSIS is set to a different month from the sheets. Change the reporting month in KSIS.'],
             ['A student is always “Not in KSIS”', 'Check the spelling in KSIS. If they are enrolled under a different name, pick them once under Fix.'],
             ['Reading failed for a page', 'Upload the scan again; if one page is very faint, rescan it.'],
+            ['A time or comment is not in KSIS', 'Open the row’s History: it says why (KSIS already had one, or the time was not clear). Type it in KSIS by hand if needed.'],
+            ['Sessions keep stopping straight away', 'Something on the centre computer is broken; the helper’s window says so. Run the installer again (section 5b), then double-click the Desktop shortcut.'],
           ]}
         />
       </Section>

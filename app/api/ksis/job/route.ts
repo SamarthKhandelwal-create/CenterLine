@@ -1,11 +1,11 @@
 import { NextResponse } from 'next/server';
 import { z } from 'zod';
 import { isAuthorizedBot } from '@/lib/ksis/bot-auth';
-import { ne } from 'drizzle-orm';
+import { eq, ne } from 'drizzle-orm';
 import { db } from '@/db';
-import { centre } from '@/db/schema';
+import { centre, ksisJob } from '@/db/schema';
 import { autoEnter } from '@/lib/ksis/auto';
-import { botReport } from '@/lib/ksis/jobs';
+import { botReport, isCrash } from '@/lib/ksis/jobs';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -28,7 +28,10 @@ export async function POST(request: Request) {
   if (!res) return NextResponse.json({ error: 'unknown job' }, { status: 404 });
   // One KSIS session at a time: when this centre's ends, the other centre gets its turn
   // if it has rows waiting (rows moved over from this centre's sheets, for instance).
-  if (update.status === 'stopped' || update.status === 'failed') {
+  // A session that crashed within a minute is not handed on: the other centre's would
+  // most likely crash the same way, and the two would hand a crash back and forth.
+  const [ended] = update.status === 'failed' ? await db.select().from(ksisJob).where(eq(ksisJob.id, jobId)) : [];
+  if (update.status === 'stopped' || (update.status === 'failed' && !(ended && isCrash(ended)))) {
     const others = await db.select({ id: centre.id, name: centre.name }).from(centre).where(ne(centre.id, centreId));
     for (const c of others) await autoEnter(c, 'CenterLine');
   }

@@ -9,8 +9,9 @@ import { scoreColumn, type KsisScore, type LevelSheet, type ParsedMarks } from '
  * the sheet number on the paper agrees with a planned packet; anything else goes back
  * to the instructor with the reason and, where one exists, the obvious fix.
  *
- * Grades only: the only cells this ever plans are the ten score cells. Time, comments,
- * levels and the plan itself are never touched.
+ * This plans the ten score cells. The day row's Time and Comments cells are planned
+ * separately (extras.ts) and never decide whether grades go in. Levels and the plan
+ * itself are never touched.
  *
  * Pure: the bot reads the card, this decides, the bot clicks. Tested without a browser.
  */
@@ -27,6 +28,10 @@ export type CardRow = {
   to: number | null;
   /** Ten score cells, index 0 = column "1". Empty cells are null. */
   scores: (string | null)[];
+  /** Minutes in the Time cell. KSIS shows an empty one as 0. */
+  time?: number | null;
+  /** The Comments cell, null when empty. */
+  comment?: string | null;
 };
 
 export type EntryInput = {

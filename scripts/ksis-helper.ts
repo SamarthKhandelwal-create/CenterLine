@@ -9,8 +9,13 @@
  *   APP_URL=https://<the CenterLine address>
  *   KSIS_BOT_SECRET=<the same secret as on the hosted site>
  *
- * The install scripts in scripts/helper/ start it at log-in, hidden, so nobody has to
- * open a terminal. One helper per computer; it runs one KSIS session at a time.
+ * The install scripts in scripts/helper/ put a "CenterLine KSIS helper" shortcut on the
+ * Desktop that starts it, so nobody has to open a terminal. One helper per computer
+ * (a second copy sees .ksis-helper.lock and exits); it runs one KSIS session at a time.
+ *
+ * A session that ends within seconds has crashed (usually a broken install). After a
+ * few in a row the helper says so plainly and pauses, instead of picking up one waiting
+ * session after another and crashing on each.
  */
 import '../db/load-env';
 import { spawn } from 'node:child_process';
@@ -25,6 +30,10 @@ const POLL_MS = 5000;
 const root = process.cwd();
 const logDir = join(root, '.ksis-backups', 'logs');
 const lock = join(root, '.ksis-helper.lock');
+/** A session shorter than this crashed. */
+const CRASH_MS = 20_000;
+const CRASHES_BEFORE_PAUSE = 3;
+const PAUSE_MS = 10 * 60_000;
 
 function log(line: string) {
   console.log(`${new Date().toISOString()}  ${line}`);
@@ -63,6 +72,16 @@ function runBot(job: { id: string; centreId: string; centreName: string }): Prom
   return new Promise((resolve) => child.on('exit', (code) => resolve(code ?? 0)));
 }
 
+/** The last non-empty line a session wrote to its log, for the helper's own window. */
+function lastLine(jobId: string): string {
+  try {
+    const lines = readFileSync(join(logDir, `${jobId}.log`), 'utf8').split(/\r?\n/).filter((l) => l.trim());
+    return lines.at(-1)?.slice(0, 300) ?? '(nothing)';
+  } catch {
+    return '(no log)';
+  }
+}
+
 async function main() {
   if (!APP || !SECRET) {
     log('Set APP_URL and KSIS_BOT_SECRET in .env.local, then start the helper again.');
@@ -80,14 +99,29 @@ async function main() {
   log(`KSIS helper "${NAME}" watching ${APP}`);
 
   let lastError = '';
+  let crashes = 0;
   for (;;) {
     try {
       const job = await claim();
       lastError = '';
       if (job) {
         log(`Opening KSIS for ${job.centreName} (session ${job.id})`);
+        const started = Date.now();
         const code = await runBot(job);
         log(`KSIS session ${job.id} ended (exit ${code})`);
+        if (Date.now() - started < CRASH_MS) {
+          crashes++;
+          log(`That session stopped after ${Math.round((Date.now() - started) / 1000)} s. Its last words: ${lastLine(job.id)}`);
+          if (crashes >= CRASHES_BEFORE_PAUSE) {
+            log(
+              `The KSIS bot has stopped straight away ${crashes} times in a row, so something on this computer is wrong ` +
+                `(see .ksis-backups/logs/${job.id}.log). Run the installer again (scripts/helper), then restart the helper. ` +
+                `Pausing for ${PAUSE_MS / 60_000} minutes instead of starting more sessions.`,
+            );
+            crashes = 0;
+            await new Promise((r) => setTimeout(r, PAUSE_MS));
+          }
+        } else crashes = 0;
         continue;
       }
     } catch (err) {

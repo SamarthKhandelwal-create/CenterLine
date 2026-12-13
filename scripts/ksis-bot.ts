@@ -10,30 +10,45 @@
  *      become ready, until the window is closed, Stop is pressed, or 30 idle minutes.
  *
  * ─── What stops this from damaging KSIS ────────────────────────────────────────────
- * Grades only. The only cells it ever changes are the ten score cells of one day's
- *   row. Time, comments, levels, plans, Report B and student records are never edited:
- *   any other change on the card makes it leave without saving.
+ * One day row only. The only cells it ever changes are, on one day's row of one card:
+ *   the ten score cells, the Time cell and the Comments cell. Levels, plans, Report B
+ *   and student records are never edited: any other change on the card makes it leave
+ *   without saving.
+ * Time and comments are extras. They go in only when KSIS's cell is empty (Time shows
+ *   0), are never appended to or overwritten, and a problem with them never stops the
+ *   grades: the row is entered again without them and the reason noted on the row.
+ *   Rows entered before this get their time and comment in a later session ("extras
+ *   only": the same checks, no grade touched), once each.
  * Check mode changes nothing at all.
  * Write firewall. Every KSIS request that is not a read is blocked, except during the
  *   one Save click, where at most one request to the score card service is let through.
  *   Anything that looks like a delete is always blocked.
  * Backup first. The whole card is saved to CenterLine and to .ksis-backups/ before it
  *   is touched; Undo works from that record.
- * Only empty cells. A score already in KSIS is never overwritten.
- * Check before saving: after clicking, the card must differ from the backup in exactly
+ * Only empty cells. A score, time or comment already in KSIS is never overwritten.
+ * Check before saving: after typing, the card must differ from the backup in exactly
  *   the planned cells with the planned values, or the page is left without saving.
  * Check after saving: the card is reopened from KSIS and compared again.
  * Circuit breaker: the first surprise ends the session and leaves every other row alone.
  * It never clicks Clear All Forward, Validate, Submit or anything in Report B, and
- *   never changes the reporting month. It uses Clear only to undo its own entry, and
- *   only with the same before/after checks.
+ *   never changes the reporting month. It clears only its own entry (grades, and the
+ *   time and comment it typed if KSIS still shows them), with the same checks.
+ *
+ * Dev tools, run by hand on the centre computer (read only, never saves):
+ *   node node_modules/tsx/dist/cli.mjs scripts/ksis-bot.ts layout - M
+ *     column headers, the score and time pads, and a no-save test of typing a time and
+ *     a comment on one card ("-" = the first Math student; or give a KSIS name. "-"
+ *     because Windows PowerShell drops an empty "" argument).
+ *   KSIS_ONLY_STUDENT="<KSIS name>" in .env.local limits sessions to that one student,
+ *     for trying a change on one card before letting it run on all of them.
  */
 import '../db/load-env';
 import { chromium, type BrowserContext, type Page } from 'playwright';
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { planEntry, normaliseScore, type CardRow, type EntryPlan } from '../lib/timesheets/plan';
-import type { QueueItem, UndoItem } from '../lib/timesheets/service';
+import { hasExtras, planExtras, type ExtrasPlan } from '../lib/timesheets/extras';
+import type { ExtrasResult, QueueItem, UndoItem } from '../lib/timesheets/service';
 
 const KSIS = 'https://us.ksisstandard.kumon.com';
 const APP = (process.env.APP_URL || 'http://localhost:3000').replace(/\/$/, '');
@@ -42,6 +57,8 @@ const CENTRE = process.env.KSIS_CENTRE_ID ?? '';
 const JOB = process.argv[2] ?? process.env.KSIS_JOB_ID ?? '';
 const BACKUPS = join(process.cwd(), '.ksis-backups');
 const CENTRE_NAME = process.env.KSIS_CENTRE_NAME ?? '';
+/** For trying a change on one card first: only this KSIS student's rows are worked on. */
+const ONLY_STUDENT = (process.env.KSIS_ONLY_STUDENT ?? '').trim().toLowerCase();
 /** The bot's own browser profile, one per centre: keeps KSIS's sign-in between sessions. Gitignored. */
 const PROFILE = join(process.cwd(), '.ksis-profile', CENTRE || 'default');
 /**
@@ -94,7 +111,7 @@ const IDLE_TIMEOUT_MS = 5 * 60_000;
 const POLL_MS = 10_000;
 
 /** Score card sheet columns, read from the live KSIS grid (SpreadJS). */
-const COL = { ch: 6, date: 8, level: 12, from: 14, to: 15, score1: 17 } as const;
+const COL = { ch: 6, date: 8, level: 12, from: 14, to: 15, time: 16, score1: 17, comment: 28 } as const;
 /** Columns KSIS itself rewrites on save (status, dirty flag, ids). Not data. */
 const FIRST_META_COL = 29;
 const scoreCol = (col: number) => COL.score1 + col - 1;
@@ -230,10 +247,20 @@ async function readCentreLabel(page: Page): Promise<string> {
 }
 
 async function checkKsisCentre(page: Page) {
+  // Right after a saved sign-in is reused, KSIS can take a while to draw its header.
+  // Wait, then reload the home page and wait again, before giving up.
   let label = '';
-  for (let i = 0; i < 20 && !label; i++) {
-    label = await readCentreLabel(page).catch(() => '');
-    if (!label) await page.waitForTimeout(500).catch(() => {});
+  for (let attempt = 0; attempt < 3 && !label; attempt++) {
+    if (attempt > 0) {
+      await report({ log: 'KSIS has not shown its centre yet. Reloading the home page…' });
+      await page.goto(`${KSIS}/#!/home`).catch(() => {});
+      await page.reload().catch(() => {});
+      await page.getByText('Enter ReportB', { exact: true }).waitFor({ timeout: 20_000 }).catch(() => {});
+    }
+    for (let i = 0; i < 40 && !label; i++) {
+      label = await readCentreLabel(page).catch(() => '');
+      if (!label) await page.waitForTimeout(500).catch(() => {});
+    }
   }
   if (!label) throw new Halt('Could not read which centre KSIS is showing');
   if (!isOurCentre(label)) {
@@ -418,7 +445,9 @@ function toCard(raw: RawCard): CardRow[] {
           const s = v[COL.score1 + i];
           return s === null || s === undefined || String(s).trim() === '' ? null : String(s).trim();
         }),
-      } satisfies CardRow;
+        time: num(v[COL.time]) ?? 0,
+        comment: v[COL.comment] == null || String(v[COL.comment]).trim() === '' ? null : String(v[COL.comment]).trim(),
+      } as CardRow;
     })
     .filter((r): r is CardRow => r !== null);
 }
@@ -573,6 +602,30 @@ async function scoreButton(page: Page, text: string) {
 }
 
 /**
+ * The time pad's button (1–9, 0, OK, CLR): the group of buttons that has a CLR, which
+ * the score pad does not. Separate from the score pad, which also has a "0".
+ */
+async function timeButton(page: Page, text: string) {
+  const id = await page.evaluate((text) => {
+    const groups = [...document.querySelectorAll('button')]
+      .filter((b) => b.textContent?.trim() === 'CLR' && (b as HTMLElement).offsetParent)
+      .map((clr) => {
+        let box: Element | null = clr.parentElement;
+        while (box && box.querySelectorAll('button').length < 12) box = box.parentElement;
+        return box;
+      })
+      .filter((b): b is Element => !!b);
+    if (groups.length !== 1) return null;
+    const b = [...groups[0]!.querySelectorAll('button')].find((x) => x.textContent?.trim() === text);
+    if (!b) return null;
+    b.setAttribute('data-ksis-bot', `time:${text}`);
+    return `time:${text}`;
+  }, text);
+  if (!id) throw new Halt(`Could not find the "${text}" button on the time pad`);
+  return page.locator(`[data-ksis-bot="${id}"]`);
+}
+
+/**
  * Selects a cell the way a person does: scroll it into view and click it. KSIS tracks
  * the selected cell itself, from real clicks; selecting through the grid's API alone
  * leaves KSIS writing the next score into whatever cell it last saw selected.
@@ -654,13 +707,19 @@ function onlyThese(before: RawCard, after: RawCard, date: string, expected: Map<
   const seen = new Set<number>();
   for (const d of diffCards(before, after)) {
     const want = expected.get(d.col);
-    if (d.date !== date || want === undefined) return `something other than a grade changed (${d.date}, column ${d.col}: "${d.before ?? ''}" → "${d.after ?? ''}")`;
-    const got = normaliseScore(d.after as string) ?? '';
-    if (got !== want) return `column ${d.col} on ${d.date} is "${d.after ?? ''}" but should be "${want}"`;
+    if (d.date !== date || want === undefined) return `something other than the planned cells changed (${d.date}, column ${d.col}: "${d.before ?? ''}" → "${d.after ?? ''}")`;
+    if (!sameCell(d.col, d.after, want)) return `column ${d.col} on ${d.date} is "${d.after ?? ''}" but should be "${want}"`;
     seen.add(d.col);
   }
   for (const col of expected.keys()) if (!seen.has(col)) return `the change to column ${col} on ${date} did not appear`;
   return null;
+}
+
+/** A cell's value against what it should be ('' = empty; an empty Time cell shows 0). */
+function sameCell(col: number, value: unknown, want: string): boolean {
+  if (col === COL.time) return Number(value ?? 0) === Number(want || 0);
+  if (col === COL.comment) return String(value ?? '').trim() === want;
+  return (normaliseScore(value as string) ?? '') === want;
 }
 
 function backupFile(tag: string, who: { studentGuid: string; classId: string }, card: RawCard) {
@@ -763,7 +822,142 @@ async function confirmFromShortlist(
   return { reason: list.length === 1 ? (reasons[0] ?? 'KSIS did not confirm the student') : `KSIS did not confirm any of ${item.studentName}: ${reasons.join('; ')}`, resolution };
 }
 
-async function handleRow(page: Page, original: QueueItem): Promise<'written' | 'already' | 'held' | 'checked'> {
+/** Reopens a card and brings `date` into view (after a save the window of days can move). */
+async function reopenAt(page: Page, who: { studentGuid: string; classId: string; studentName: string; subject: 'M' | 'R' }, date: string, widened: boolean): Promise<RawCard> {
+  let raw = await openCard(page, who);
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if ((attempt > 0 || !widened) && toCard(raw).some((r) => r.date === date)) return raw;
+    raw = (await showDate(page, date)) ?? raw;
+    if (toCard(raw).some((r) => r.date === date)) return raw;
+    await page.waitForTimeout(1500);
+    raw = await openCard(page, who);
+  }
+  return raw;
+}
+
+/** "time 25 min, comment "…"" for the log. */
+function extrasText(e: { time?: number; comment?: string }): string {
+  return [e.time !== undefined ? `time ${e.time} min` : '', e.comment !== undefined ? `comment "${e.comment}"` : ''].filter(Boolean).join(', ');
+}
+
+/**
+ * Types the planned time (on the time pad: digits, then OK) and comment (typed, then
+ * Enter) into one day row. Each is read back at once. Returns what went wrong, or null.
+ * Nothing is saved here.
+ */
+async function typeExtras(page: Page, row: number, plan: ExtrasPlan): Promise<string | null> {
+  if (plan.time !== undefined) {
+    await selectCell(page, row, COL.time);
+    const ok = await timeButton(page, 'OK');
+    let enabled = false;
+    for (let i = 0; i < 10 && !enabled; i++) {
+      enabled = await ok.isEnabled().catch(() => false);
+      if (!enabled) await page.waitForTimeout(500);
+    }
+    if (!enabled) return 'KSIS keeps the time pad greyed out on this card';
+    for (const digit of String(plan.time)) {
+      await (await timeButton(page, digit)).click();
+      await page.waitForTimeout(120);
+    }
+    // The cell only takes the number on OK (which then moves the selection on).
+    await ok.click();
+    await page.waitForTimeout(300);
+    const got = await cellValue(page, row, COL.time);
+    if (Number(got || 0) !== plan.time) return `the Time cell shows "${got}" after typing ${plan.time}`;
+  }
+  if (plan.comment !== undefined) {
+    await selectCell(page, row, COL.comment);
+    await page.keyboard.type(plan.comment, { delay: 15 });
+    await page.keyboard.press('Enter');
+    await page.waitForTimeout(300);
+    const got = await cellValue(page, row, COL.comment);
+    if (got !== plan.comment) return `the Comments cell shows "${got}" after typing "${plan.comment}"`;
+  }
+  return null;
+}
+
+function extrasExpected(plan: ExtrasPlan): [number, string][] {
+  return [
+    ...(plan.time !== undefined ? ([[COL.time, String(plan.time)]] as [number, string][]) : []),
+    ...(plan.comment !== undefined ? ([[COL.comment, plan.comment]] as [number, string][]) : []),
+  ];
+}
+
+/** What KSIS's day row and the sheet say about time and comment, for this item. */
+function extrasFor(item: QueueItem, card: CardRow | undefined): ExtrasPlan & { notes: string[] } {
+  const want = item.extras;
+  if (!want || !card) return { warnings: [], notes: want?.notes ?? [] };
+  const p = planExtras(card, want);
+  return { ...p, notes: [...want.notes, ...p.warnings] };
+}
+
+/**
+ * Adds only a time and comment to a day row whose grades are already in KSIS. Same
+ * safety as grades: backup, read back, exactly these cells before saving, and again
+ * after reopening (a surprise after saving stops the session).
+ */
+async function writeExtrasOnly(page: Page, item: QueueItem, before: RawCard, date: string, plan: ExtrasPlan & { notes: string[] }, widened: boolean): Promise<ExtrasResult> {
+  const who = `${item.studentName} (${item.subject === 'M' ? 'Math' : 'Reading'})`;
+  const card = toCard(before).find((r) => r.date === date);
+  if (!card) return { status: 'failed', wrote: {}, notes: [...plan.notes, `Time and comment not added: the score card does not show ${date}`] };
+  if (!hasExtras(plan)) return { status: 'done', wrote: {}, notes: plan.notes };
+  backupFile('before-extras', item, before);
+  const problem = (await typeExtras(page, card.row, plan)) ?? onlyThese(before, await readRawCard(page), date, new Map(extrasExpected(plan)));
+  if (problem) {
+    await leaveWithoutSaving(page);
+    await report({ log: `${who}: time and comment not added, nothing saved — ${problem}` });
+    return { status: 'failed', wrote: {}, notes: [...plan.notes, `Time and comment not added to KSIS: ${problem}`] };
+  }
+  await save(page);
+  const after = await reopenAt(page, item, date, widened);
+  backupFile('after-extras', item, after);
+  const saved = onlyThese(before, after, date, new Map(extrasExpected(plan)));
+  const wrote = { ...(plan.time !== undefined ? { time: plan.time } : {}), ...(plan.comment !== undefined ? { comment: plan.comment } : {}) };
+  if (saved) throw new Halt(`${who}: after saving the time and comment, ${saved}`);
+  return { status: 'done', wrote, notes: plan.notes };
+}
+
+/** An entered row's time and comment, added in a later session (the backfill). */
+async function handleExtrasOnly(page: Page, item: QueueItem): Promise<'written' | 'already' | 'held' | 'checked'> {
+  const date = item.extrasOnly!.date;
+  const who = `${item.studentName} (${item.subject === 'M' ? 'Math' : 'Reading'})`;
+  let before = await openCard(page, item);
+  let widened = false;
+  if (!toCard(before).some((r) => r.date === date)) {
+    const wider = await showDate(page, date);
+    if (wider) {
+      before = wider;
+      widened = true;
+    }
+  }
+  const card = toCard(before).find((r) => r.date === date);
+  const plan = extrasFor(item, card);
+  if (mode === 'check') {
+    await report({ log: `${who}: already in KSIS; ${hasExtras(plan) ? `would add ${extrasText(plan)} on ${date}` : 'no time or comment to add'}${plan.notes.length ? ` (${plan.notes.join('; ')})` : ''}` });
+    return 'checked';
+  }
+  let result: ExtrasResult;
+  try {
+    result = await writeExtrasOnly(page, item, before, date, plan, widened);
+  } catch (err) {
+    if (err instanceof Halt) await api('/api/ksis/extras-result', { centreId: CENTRE, rowId: item.rowId, date, status: 'failed', wrote: {}, notes: [`Stopped after saving: ${err.message}`] }).catch(() => {});
+    throw err;
+  }
+  await api('/api/ksis/extras-result', { centreId: CENTRE, rowId: item.rowId, date, ...result });
+  if (result.status === 'done' && hasExtras(result.wrote)) {
+    await report({ log: `${who}: added ${extrasText(result.wrote)} on ${date}` });
+    return 'written';
+  }
+  if (result.status === 'done') await report({ log: `${who}: nothing to add on ${date}${result.notes.length ? ` (${result.notes.join('; ')})` : ''}` });
+  return result.status === 'done' ? 'already' : 'held';
+}
+
+/**
+ * `skipExtras`: why this row is being entered again without its time and comment
+ * (they caused a problem the first time). Grades never wait on them.
+ */
+async function handleRow(page: Page, original: QueueItem, skipExtras?: string): Promise<'written' | 'already' | 'held' | 'checked'> {
+  if (original.extrasOnly) return handleExtrasOnly(page, original);
   let item = original;
   let confirmed: { studentGuid: string; classId: string; studentName: string } | undefined;
   if (original.shortlist?.length) {
@@ -791,35 +985,37 @@ async function handleRow(page: Page, original: QueueItem): Promise<'written' | '
       plan = planEntry(toCard(before), item.input);
     }
   }
-  // Reading the card again must show the same window, or the comparison means nothing.
-  // After a save the card's window of dates can move; try a few times to bring the day
-  // back into view before concluding the save cannot be checked.
-  const reopen = async (date: string) => {
-    let raw = await openCard(page, item);
-    for (let attempt = 0; attempt < 3; attempt++) {
-      if ((attempt > 0 || !widened) && toCard(raw).some((r) => r.date === date)) return raw;
-      raw = (await showDate(page, date)) ?? raw;
-      if (toCard(raw).some((r) => r.date === date)) return raw;
-      await page.waitForTimeout(1500);
-      raw = await openCard(page, item);
-    }
-    return raw;
-  };
 
   if (plan.kind === 'review') {
     await api('/api/ksis/result', { centreId: CENTRE, rowId: item.rowId, mode, plan, confirmed });
     await report({ log: `${who}: sent to you — ${plan.reason}` });
     return 'held';
   }
+  const target = toCard(before).find((r) => r.row === plan.row);
+  const extras: ExtrasPlan & { notes: string[] } = skipExtras
+    ? { warnings: [], notes: [...(item.extras?.notes ?? []), `Time and comment not added to KSIS: ${skipExtras}`] }
+    : extrasFor(item, target);
+  const also = hasExtras(extras) ? `, and ${extrasText(extras)}` : '';
   if (plan.kind === 'already_entered') {
-    if (mode === 'enter') await api('/api/ksis/result', { centreId: CENTRE, rowId: item.rowId, mode, plan, confirmed });
-    await report({ log: `${who}: already in KSIS` });
+    if (mode === 'check') {
+      await report({ log: `${who}: already in KSIS${hasExtras(extras) ? `; would add ${extrasText(extras)}` : ''}` });
+      return 'already';
+    }
+    let result: ExtrasResult;
+    try {
+      result = await writeExtrasOnly(page, item, before, plan.date, extras, widened);
+    } catch (err) {
+      if (err instanceof Halt) await api('/api/ksis/result', { centreId: CENTRE, rowId: item.rowId, mode, plan, confirmed, extras: { status: 'failed', wrote: {}, notes: [`Stopped after saving: ${err.message}`] } }).catch(() => {});
+      throw err;
+    }
+    await api('/api/ksis/result', { centreId: CENTRE, rowId: item.rowId, mode, plan, confirmed, extras: result });
+    await report({ log: `${who}: already in KSIS${hasExtras(result.wrote) ? `; added ${extrasText(result.wrote)}` : ''}` });
     return 'already';
   }
   const grades = plan.cells.map((c) => c.value).join(' ');
   if (mode === 'check') {
     await api('/api/ksis/result', { centreId: CENTRE, rowId: item.rowId, mode, plan, confirmed });
-    await report({ log: `${who}: would enter ${grades} on ${plan.date}` });
+    await report({ log: `${who}: would enter ${grades} on ${plan.date}${also}${extras.notes.length ? ` (${extras.notes.join('; ')})` : ''}` });
     return 'checked';
   }
 
@@ -868,31 +1064,48 @@ async function handleRow(page: Page, original: QueueItem): Promise<'written' | '
     if (got !== cell.value) return giveUp(`box ${cell.col} shows "${got ?? ''}" but should be "${cell.value}"`);
   }
   const expected = new Map(plan.cells.map((c) => [scoreCol(c.col), c.value as string]));
-  const typed = await readRawCard(page);
-  const problem = onlyThese(before, typed, plan.date, expected);
-  if (problem) return giveUp(problem);
+  const gradesOnly = onlyThese(before, await readRawCard(page), plan.date, expected);
+  if (gradesOnly) return giveUp(gradesOnly);
+  // The grades are right. Now the time and comment; if they misbehave, start this row
+  // again without them, so the grades still go in.
+  if (hasExtras(extras)) {
+    for (const [col, value] of extrasExpected(extras)) expected.set(col, value);
+    const problem = (await typeExtras(page, plan.row, extras)) ?? onlyThese(before, await readRawCard(page), plan.date, expected);
+    if (problem) {
+      await leaveWithoutSaving(page);
+      await report({ log: `${who}: the time or comment did not go in cleanly (${problem}); entering the grades without them` });
+      return handleRow(page, original, problem);
+    }
+  }
 
   await save(page);
-  const after = await reopen(plan.date);
+  const after = await reopenAt(page, item, plan.date, widened);
   backupFile('after', item, after);
   const saved = onlyThese(before, after, plan.date, expected);
+  const wrote = { ...(extras.time !== undefined ? { time: extras.time } : {}), ...(extras.comment !== undefined ? { comment: extras.comment } : {}) };
   const change = {
     cardRow: plan.row,
     cardDate: plan.date,
     cells: plan.cells.map((c) => ({ col: c.col, before: null, after: c.value })),
     backup: before,
   };
+  const extrasResult: ExtrasResult = { status: skipExtras ? 'failed' : 'done', wrote, notes: extras.notes };
   if (saved) {
-    await api('/api/ksis/result', { centreId: CENTRE, rowId: item.rowId, mode, plan, change, error: saved, confirmed });
+    await api('/api/ksis/result', { centreId: CENTRE, rowId: item.rowId, mode, plan, change, extras: extrasResult, error: saved, confirmed });
     throw new Halt(`${who}: after saving, ${saved}`);
   }
-  await api('/api/ksis/result', { centreId: CENTRE, rowId: item.rowId, mode, plan, change, confirmed });
-  await report({ log: `${who}: entered ${grades} on ${plan.date}` });
+  await api('/api/ksis/result', { centreId: CENTRE, rowId: item.rowId, mode, plan, change, extras: extrasResult, confirmed });
+  await report({ log: `${who}: entered ${grades} on ${plan.date}${hasExtras(wrote) ? `, and ${extrasText(wrote)}` : ''}` });
   return 'written';
 }
 
-/** Takes the bot's own grades back out: Clear on exactly those cells, then the same checks. */
-async function handleUndo(page: Page, u: UndoItem) {
+/**
+ * Takes the bot's own entry back out: Clear on exactly the grade cells it filled, and
+ * Delete on the Time and Comments cells it typed (only those KSIS still shows as the
+ * bot left them), then the same checks. If clearing the time or comment misbehaves, the
+ * grades are taken out on their own and the time and comment left for a person.
+ */
+async function handleUndo(page: Page, u: UndoItem, gradesOnly = false) {
   const who = `${u.studentName} (${u.subject === 'M' ? 'Math' : 'Reading'})`;
   // Find the day by its date: the card's window of days can move between sessions.
   let before = await openCard(page, u);
@@ -914,6 +1127,12 @@ async function handleUndo(page: Page, u: UndoItem) {
       return;
     }
   }
+  // The time and comment are cleared only if they are still what the bot typed.
+  const clearTime = !gradesOnly && u.extras?.time !== undefined && (card.time ?? 0) === u.extras.time;
+  const clearComment = !gradesOnly && u.extras?.comment !== undefined && card.comment === u.extras.comment;
+  const left: string[] = [];
+  if (!gradesOnly && u.extras?.time !== undefined && !clearTime) left.push('the time (changed in KSIS since)');
+  if (!gradesOnly && u.extras?.comment !== undefined && !clearComment) left.push('the comment (changed in KSIS since)');
   backupFile('before-undo', u, before);
   const clear = toolbarButton(page, 'Clear');
   setDialogPolicy(page, 'accept');
@@ -923,13 +1142,28 @@ async function handleUndo(page: Page, u: UndoItem) {
       await clear.click();
       await page.waitForTimeout(300);
     }
+    for (const [on, col] of [
+      [clearTime, COL.time],
+      [clearComment, COL.comment],
+    ] as const) {
+      if (!on) continue;
+      await selectCell(page, card.row, col);
+      await page.keyboard.press('Delete');
+      await page.waitForTimeout(300);
+    }
   } finally {
     setDialogPolicy(page, 'refuse');
   }
   const expected = new Map(u.cells.map((c) => [scoreCol(c.col), c.before ?? '']));
+  if (clearTime) expected.set(COL.time, '');
+  if (clearComment) expected.set(COL.comment, '');
   const problem = onlyThese(before, await readRawCard(page), u.cardDate, expected);
   if (problem) {
     await leaveWithoutSaving(page);
+    if (clearTime || clearComment) {
+      await report({ log: `${who}: clearing the time or comment did not work cleanly (${problem}); taking out only the grades` });
+      return handleUndo(page, u, true);
+    }
     await api('/api/ksis/undo-result', { centreId: CENTRE, changeId: u.changeId, ok: false, note: `Not saved: KSIS's Clear did more than remove these grades (${problem}). Remove them by hand.` });
     await report({ log: `${who}: undo not saved — ${problem}` });
     return;
@@ -943,8 +1177,11 @@ async function handleUndo(page: Page, u: UndoItem) {
     await api('/api/ksis/undo-result', { centreId: CENTRE, changeId: u.changeId, ok: false, note: `After saving, ${saved}` });
     throw new Halt(`${who}: undo — after saving, ${saved}`);
   }
-  await api('/api/ksis/undo-result', { centreId: CENTRE, changeId: u.changeId, ok: true, note: `Cleared ${u.cells.length} grade(s) on ${u.cardDate}` });
-  await report({ log: `${who}: undone — ${u.cells.length} grade(s) removed from ${u.cardDate}` });
+  if (gradesOnly && u.extras && (u.extras.time !== undefined || u.extras.comment !== undefined)) left.push('the time and comment (KSIS would not clear them cleanly)');
+  const cleared = [`${u.cells.length} grade(s)`, clearTime ? 'the time' : '', clearComment ? 'the comment' : ''].filter(Boolean).join(', ');
+  const note = `Cleared ${cleared} on ${u.cardDate}${left.length ? `. Left in KSIS: ${left.join('; ')} — remove by hand if needed` : ''}`;
+  await api('/api/ksis/undo-result', { centreId: CENTRE, changeId: u.changeId, ok: true, note });
+  await report({ log: `${who}: undone — ${note}` });
 }
 
 // ─── Session ─────────────────────────────────────────────────────────────────────
@@ -964,13 +1201,17 @@ async function session() {
     });
     await checkKsisCentre(page);
     await refreshRoster(page);
+    if (ONLY_STUDENT) await report({ log: `Only working on "${process.env.KSIS_ONLY_STUDENT}" this session (KSIS_ONLY_STUDENT).` });
 
     let lastWork = Date.now();
     for (;;) {
       if (windowClosed) throw new Stopped('The KSIS window was closed.');
       if (await report({})) throw new Stopped('Stopped from CenterLine.');
 
-      const { items, undos } = await api<{ items: QueueItem[]; undos: UndoItem[] }>(`/api/ksis/queue?centreId=${CENTRE}`);
+      const queue = await api<{ items: QueueItem[]; undos: UndoItem[] }>(`/api/ksis/queue?centreId=${CENTRE}&extras=1`);
+      const mine = (name: string) => !ONLY_STUDENT || name.toLowerCase().includes(ONLY_STUDENT);
+      const items = queue.items.filter((i) => mine(i.studentName));
+      const undos = queue.undos.filter((u) => mine(u.studentName));
       const todo = items.filter((i) => seen.get(i.rowId) !== i.updatedAt);
       const work = (mode === 'enter' ? undos.length : 0) + todo.length;
 
@@ -1144,7 +1385,92 @@ async function probe(name: string, subject: 'M' | 'R', date: string) {
   }
 }
 
-if (process.argv[2] === 'probe') {
+/**
+ * Read-only dev tool: what the score card looks like to the bot. Prints the column
+ * headers (with which are locked), the score and time pads, then on one empty day row
+ * types a time on the time pad and a comment, shows exactly which cells changed, tries
+ * clearing them again with Delete, and leaves WITHOUT saving (the firewall also blocks
+ * any save). Run by hand on the centre computer:
+ *   node node_modules/tsx/dist/cli.mjs scripts/ksis-bot.ts layout - M
+ *   node node_modules/tsx/dist/cli.mjs scripts/ksis-bot.ts layout "<KSIS name>" R
+ * "-" means the first student in Report B with that subject.
+ */
+async function layout(name: string, subject: 'M' | 'R') {
+  const { browser, page } = await openKsis();
+  try {
+    for (let i = 0; i < 20 && !(await page.getByText('Enter ReportB', { exact: true }).isVisible().catch(() => false)); i++) await page.waitForTimeout(1000);
+    firewall.armed = true;
+    await page.goto(`${KSIS}/#!/reportbeditgrid`);
+    const cd = subject === 'M' ? '010' : '022';
+    let who: { studentGuid: string; classId: string; name: string } | null = null;
+    for (let i = 0; i < 40 && !who; i++) {
+      await page.waitForTimeout(500);
+      who = await page.evaluate(
+        ({ name, cd }) => {
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          const s = [...document.querySelectorAll('.ng-scope')].map((e) => (window as any).angular.element(e).scope()).find((x: any) => x?.vm?.rbeData?.data);
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          const r = s?.vm.rbeData.data.find((x: any) => x.subject?.subjectCd === cd && x.currentWorksheet?.worksheetName && (name === '-' || x.studentName === name));
+          return r ? { studentGuid: r.studentGuid, classId: String(r.classId), name: r.studentName as string } : null;
+        },
+        { name, cd },
+      );
+      if (!who && i % 8 === 7) await page.locator('.pagination li a', { hasText: '›' }).first().click().catch(() => {});
+    }
+    if (!who) throw new Error(`${name === '-' ? `No ${subject} student` : name} not found in Report B`);
+    const item = { studentGuid: who.studentGuid, classId: who.classId, studentName: who.name, subject };
+    const before = await openCard(page, item);
+    console.log(`LAYOUT card: ${before.title}`);
+    const cols = await page.evaluate(() => {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const GC = (window as any).GC;
+      const sh = GC.Spread.Sheets.findControl(document.getElementById('scList')).getActiveSheet();
+      const out: string[] = [];
+      for (let c = 0; c < sh.getColumnCount(); c++) {
+        const h = sh.getValue(0, c, GC.Spread.Sheets.SheetArea.colHeader);
+        const visible = sh.getColumnVisible(c) && sh.getColumnWidth(c) > 0;
+        out.push(`${c}:${h ?? ''}${visible ? '' : ' (hidden)'}${sh.getCell(1, c).locked() ? ' [locked]' : ''}`);
+      }
+      return out;
+    });
+    console.log(`LAYOUT columns: ${cols.join(' | ')}`);
+    const pads = await page.evaluate(() =>
+      [...document.querySelectorAll('button')]
+        .filter((b) => ['CLR', '***'].includes(b.textContent?.trim() ?? '') && (b as HTMLElement).offsetParent)
+        .map((b) => {
+          let box: Element | null = b.parentElement;
+          while (box && box.querySelectorAll('button').length < 6) box = box.parentElement;
+          return box ? [...box.querySelectorAll('button')].map((x) => x.textContent?.trim()).join(' ') : '';
+        }),
+    );
+    console.log(`LAYOUT pads: ${pads.map((p) => `[${p}]`).join(' ')}`);
+    const card = toCard(before);
+    const row = card.find((r) => r.from != null && (r.time ?? 0) === 0 && !r.comment) ?? card.find((r) => (r.time ?? 0) === 0 && !r.comment);
+    if (!row) throw new Error('No day row with an empty time and comment on this card');
+    console.log(`LAYOUT test row ${row.row} (${row.date}, ${row.level} ${row.from ?? ''}–${row.to ?? ''}): time ${row.time}, comment ${JSON.stringify(row.comment)}`);
+    const problem = await typeExtras(page, row.row, { time: 25, comment: 'CenterLine test', warnings: [] });
+    console.log(`LAYOUT typed time 25 and a comment: ${problem ?? 'both read back correctly'}`);
+    console.log(`LAYOUT cells changed: ${JSON.stringify(diffCards(before, await readRawCard(page)))}`);
+    for (const col of [COL.time, COL.comment]) {
+      await selectCell(page, row.row, col);
+      await page.keyboard.press('Delete');
+      await page.waitForTimeout(300);
+      console.log(`LAYOUT after Delete on column ${col}: "${await cellValue(page, row.row, col)}"`);
+    }
+    console.log(`LAYOUT cells changed after clearing: ${JSON.stringify(diffCards(before, await readRawCard(page)))}`);
+    await leaveWithoutSaving(page);
+    console.log(`LAYOUT left without saving. Firewall: writes ${JSON.stringify(firewall.writes)} blocked ${JSON.stringify(firewall.blocked)}`);
+  } finally {
+    await rememberSignIn(browser, page);
+    await browser.close().catch(() => {});
+  }
+}
+
+if (process.argv[2] === 'layout') {
+  layout(process.argv[3] ?? '-', (process.argv[4] as 'M' | 'R') ?? 'M')
+    .catch((e) => console.error('LAYOUT failed:', e))
+    .finally(() => process.exit(0));
+} else if (process.argv[2] === 'probe') {
   probe(process.argv[3] ?? '', (process.argv[4] as 'M' | 'R') ?? 'R', process.argv[5] ?? '')
     .catch((e) => console.error('PROBE failed:', e))
     .finally(() => process.exit(0));

@@ -1,6 +1,6 @@
 import 'server-only';
 import { readPdf } from './pdf-store';
-import { and, asc, desc, eq, inArray, max } from 'drizzle-orm';
+import { and, asc, desc, eq, inArray, isNull, max } from 'drizzle-orm';
 import { db } from '@/db';
 import {
   centre as centreT,
@@ -19,6 +19,8 @@ import { extractPage, splitPdf, timesheetCheckModel, timesheetModel, type Extrac
 import { nameSimilarity, normaliseName, type RosterStudent } from './match';
 import { parseLevelSheet, parseMarks, percentReadings, type Subject } from './notation';
 import type { EntryInput, EntryPlan } from './plan';
+import { sheetExtras, type ExtrasRecord } from './extras';
+import type { NoteDecision } from './instruct';
 
 /** Pages read at once. Enough to finish a day's scan in one page's time, no more. */
 const CONCURRENCY = 4;
@@ -720,13 +722,20 @@ export async function markNotInKsis(centreId: string, rowId: string, actor: stri
  * through exactly the same checks as a manual fix.
  */
 export async function applyNote(centreId: string, rowId: string, note: string, actor: string): Promise<string> {
+  const d = await decideFromText(centreId, rowId, note, 'instructor');
+  if (d.action === 'unclear') throw new Error(`${d.explanation} Add a little more detail, or use Fix.`);
+  return applyDecision(centreId, rowId, d, `Instructor note: "${note.slice(0, 200)}" — ${d.explanation}`, actor);
+}
+
+async function decideFromText(centreId: string, rowId: string, text: string, source: 'instructor' | 'sheet') {
   const { interpretNote } = await import('./instruct');
   const row = await getRow(centreId, rowId);
   const [upload] = await db.select({ classDate: timesheetUpload.classDate }).from(timesheetUpload).where(eq(timesheetUpload.id, row.uploadId));
   const roster = await loadRoster(centreId);
   const f = fieldsOf(row);
-  const d = await interpretNote({
-    note,
+  return interpretNote({
+    source,
+    note: text,
     row: {
       writtenName: f.name,
       subject: f.subject,
@@ -737,8 +746,11 @@ export async function applyNote(centreId: string, rowId: string, note: string, a
     },
     roster,
   });
-  const quoted = `Instructor note: "${note.slice(0, 200)}" — ${d.explanation}`;
-  if (d.action === 'unclear') throw new Error(`${d.explanation} Add a little more detail, or use Fix.`);
+}
+
+/** Carries out a decision read from a note or a sheet comment, through the same checks as a manual fix. */
+async function applyDecision(centreId: string, rowId: string, d: NoteDecision, quoted: string, actor: string): Promise<string> {
+  const roster = await loadRoster(centreId);
   if (d.action === 'ignore') {
     await setIgnored(centreId, rowId, true, actor);
     return d.explanation;
@@ -763,6 +775,65 @@ export async function applyNote(centreId: string, rowId: string, note: string, a
   };
   const updated = await editRow(centreId, rowId, edit, actor, quoted);
   return updated.status === 'ready' ? `${d.explanation} It is ready for KSIS.` : `${d.explanation} Still held: ${(updated.issues as string[])[0] ?? 'see the row'}`;
+}
+
+/**
+ * A held row whose sheet has a comment: let the comment help, once. "did the 12/1
+ * packet", "practice packet", "this is Omar" become the same edit an instructor's note
+ * would, and still have to pass the KSIS check. A comment about something else changes
+ * nothing. Each row is tried at most once (its history gets a 'comment_assist'
+ * version), and nothing here ever throws: it is a helper, never a step that can fail.
+ * Returns how many rows it changed.
+ */
+export async function assistFromComments(centreId: string, rowIds?: string[]): Promise<number> {
+  let changed = 0;
+  try {
+    if (!process.env.ANTHROPIC_API_KEY) return 0;
+    const held = await db
+      .select()
+      .from(timesheetRow)
+      .where(
+        and(
+          eq(timesheetRow.centreId, centreId),
+          inArray(timesheetRow.status, ['needs_review', 'unmatched']),
+          ...(rowIds ? [inArray(timesheetRow.id, rowIds.length ? rowIds : ['00000000-0000-0000-0000-000000000000'])] : []),
+        ),
+      );
+    const candidates = held.filter((r) => cleanCommentText(r) && !(r.issues as string[]).some((i) => i.startsWith('Discontinued') || i.startsWith('Not in KSIS (instructor)')));
+    if (!candidates.length) return 0;
+    const tried = new Set(
+      (
+        await db
+          .select({ rowId: timesheetRowVersion.rowId })
+          .from(timesheetRowVersion)
+          .where(and(inArray(timesheetRowVersion.rowId, candidates.map((r) => r.id)), eq(timesheetRowVersion.action, 'comment_assist')))
+      ).map((v) => v.rowId),
+    );
+    const { assistModel } = await import('./instruct');
+    const actor = `Claude (${assistModel()}), from the sheet's comment`;
+    for (const row of candidates) {
+      if (tried.has(row.id)) continue;
+      const comment = cleanCommentText(row)!;
+      try {
+        const d = await decideFromText(centreId, row.id, comment, 'sheet');
+        const act = d.action !== 'unclear';
+        await addVersion(db, row, 'comment_assist', act ? `Sheet comment "${comment}": ${d.explanation}` : `Sheet comment "${comment}" does not say how to enter the row; left as it was`, actor);
+        if (!act) continue;
+        await applyDecision(centreId, row.id, d, `Sheet comment: "${comment}" — ${d.explanation}`, actor);
+        changed++;
+      } catch (err) {
+        await addVersion(db, row, 'comment_assist', `Sheet comment "${comment}" could not be used: ${(err as Error).message}`, actor).catch(() => {});
+      }
+    }
+  } catch {
+    // A helper only: a failure here leaves the rows exactly as they were.
+  }
+  return changed;
+}
+
+function cleanCommentText(row: Pick<TimesheetRow, 'raw'>): string | null {
+  const c = ((row.raw as ExtractedRow).comment ?? '').replace(/\s+/g, ' ').trim();
+  return c ? c.slice(0, 300) : null;
 }
 
 /** Puts a row back the way it was at an earlier version. Itself recorded as a new version. */
@@ -850,6 +921,17 @@ export type QueueItem = {
    * "studentGuid:classId" — so a packet repeated by plan goes on its next row.
    */
   usedDates: Record<string, string[]>;
+  /**
+   * The sheet's Time and Comments for this row, to go on the same day row as the
+   * grades when KSIS's cells are empty. `notes` say why something was left out.
+   * Optional so a queue from an older server still works.
+   */
+  extras?: { time: number | null; comment: string | null; notes: string[] };
+  /**
+   * Set on a row already in KSIS whose time and comment are not there yet: open the
+   * card on this day and add only those. No grades are touched.
+   */
+  extrasOnly?: { date: string };
 };
 
 export type UndoItem = {
@@ -862,9 +944,23 @@ export type UndoItem = {
   cardRow: number;
   cardDate: string;
   cells: { col: number; before: string | null; after: string }[];
+  /** The Time and Comments the bot typed with these grades: cleared too, if KSIS still shows them. */
+  extras?: { time?: number; comment?: string } | null;
 };
 
-export async function buildQueue(centreId: string): Promise<{ items: QueueItem[]; undos: UndoItem[] }> {
+/** The sheet's time and comment for a row, ready for KSIS. */
+export function extrasOf(row: Pick<TimesheetRow, 'raw' | 'secondRead' | 'time'>): { time: number | null; comment: string | null; notes: string[] } {
+  const raw = row.raw as ExtractedRow;
+  const second = row.secondRead as ExtractedRow | null;
+  return sheetExtras({ edited: row.time, time: raw.time, comment: raw.comment, unclear: raw.unclear, second });
+}
+
+/**
+ * `withExtras`: the bot asking knows how to add a time and comment on their own (it
+ * sends ?extras=1). An older bot is never sent "extras only" items, which it would
+ * mistake for rows to enter.
+ */
+export async function buildQueue(centreId: string, withExtras = true): Promise<{ items: QueueItem[]; undos: UndoItem[] }> {
   const rows = await db
     .select({ row: timesheetRow, classDate: timesheetUpload.classDate })
     .from(timesheetRow)
@@ -914,6 +1010,7 @@ export async function buildQueue(centreId: string): Promise<{ items: QueueItem[]
       updatedAt: row.updatedAt.toISOString(),
       subject,
       usedDates: usedFor(row.id),
+      extras: extrasOf(row),
     };
     const input: EntryInput = {
       classDate: row.classDate ?? classDate,
@@ -948,6 +1045,8 @@ export async function buildQueue(centreId: string): Promise<{ items: QueueItem[]
     });
   }
 
+  if (withExtras) items.push(...(await extrasBackfill(centreId)));
+
   const changes = await db.select().from(ksisChange).where(and(eq(ksisChange.centreId, centreId), eq(ksisChange.status, 'undo_requested')));
   const undos: UndoItem[] = changes.map((c) => ({
     changeId: c.id,
@@ -959,8 +1058,51 @@ export async function buildQueue(centreId: string): Promise<{ items: QueueItem[]
     cardRow: c.cardRow,
     cardDate: c.cardDate,
     cells: c.cells as UndoItem['cells'],
+    extras: (c.extras as UndoItem['extras']) ?? null,
   }));
   return { items, undos };
+}
+
+/**
+ * Rows already in KSIS whose time and comment have not been added yet (entered before
+ * the bot wrote them, or by a bot that did not): one "extras only" item each, for the
+ * day the grades went on. Rows with nothing to add, or with an Undo waiting, are left out.
+ */
+async function extrasBackfill(centreId: string): Promise<QueueItem[]> {
+  const rows = await db
+    .select()
+    .from(timesheetRow)
+    .where(and(eq(timesheetRow.centreId, centreId), inArray(timesheetRow.status, ['entered', 'already_entered']), isNull(timesheetRow.ksisExtras)))
+    .orderBy(asc(timesheetRow.classDate), asc(timesheetRow.page), asc(timesheetRow.line));
+  if (!rows.length) return [];
+  const undoing = new Set(
+    (
+      await db
+        .select({ rowId: ksisChange.rowId })
+        .from(ksisChange)
+        .where(and(eq(ksisChange.centreId, centreId), eq(ksisChange.status, 'undo_requested')))
+    ).map((c) => c.rowId),
+  );
+  const out: QueueItem[] = [];
+  for (const row of rows) {
+    const date = (row.ksisPlan as { date?: string } | null)?.date;
+    if (!date || !row.studentGuid || !row.classId || !row.subject || undoing.has(row.id)) continue;
+    const extras = extrasOf(row);
+    if (extras.time == null && !extras.comment) continue;
+    out.push({
+      rowId: row.id,
+      updatedAt: row.updatedAt.toISOString(),
+      studentGuid: row.studentGuid,
+      classId: row.classId,
+      studentName: row.studentName ?? '',
+      subject: row.subject as Subject,
+      input: { classDate: row.classDate ?? date, levelSheets: [], marks: { kind: 'none' } },
+      usedDates: {},
+      extras,
+      extrasOnly: { date },
+    });
+  }
+  return out;
 }
 
 export type BotResult = {
@@ -976,8 +1118,19 @@ export type BotResult = {
   plan: EntryPlan;
   /** Present when grades were written: exactly what changed, and the card beforehand. */
   change?: { cardRow: number; cardDate: string; cells: { col: number; before: string | null; after: string }[]; backup: unknown };
+  /** What became of the row's time and comment (enter mode, grades written or already there). */
+  extras?: ExtrasResult;
   error?: string;
 };
+
+export type ExtrasResult = { status: 'done' | 'failed'; wrote: { time?: number; comment?: string }; notes: string[] };
+
+function describeExtras(wrote: ExtrasResult['wrote']): string {
+  const parts: string[] = [];
+  if (wrote.time !== undefined) parts.push(`time ${wrote.time} min`);
+  if (wrote.comment !== undefined) parts.push(`comment "${wrote.comment}"`);
+  return parts.join(', ');
+}
 
 function describePlan(plan: EntryPlan): string {
   if (plan.kind === 'write') return `${plan.date} ${plan.level} ${plan.from}–${plan.to}: ${plan.cells.map((c) => `${c.col}:${c.value}`).join(' ')}`;
@@ -1037,9 +1190,11 @@ export async function recordBotResult(centreId: string, r: BotResult): Promise<{
     // re-checks rows whose updatedAt moved) would check the same row forever.
     await db.update(timesheetRow).set({ ksisPlan: r.plan }).where(eq(timesheetRow.id, row.id));
   } else {
-    const warnings = [...new Set([...((row.warnings as string[]) ?? []), ...r.plan.warnings])];
+    const warnings = [...new Set([...((row.warnings as string[]) ?? []), ...r.plan.warnings, ...(r.extras?.notes ?? [])])];
     const status = r.plan.kind === 'write' ? 'entered' : 'already_entered';
-    const [u] = await set({ status, ksisPlan: r.plan, warnings, enteredAt: now });
+    // Without an extras report (an older bot) the row is left for the time-and-comment pass.
+    const ksisExtras: ExtrasRecord | null = r.extras ? { status: r.extras.status, date: r.plan.date, wrote: r.extras.wrote, notes: r.extras.notes, at: now.toISOString() } : null;
+    const [u] = await set({ status, ksisPlan: r.plan, warnings, enteredAt: now, ksisExtras });
     if (r.plan.kind === 'write' && r.change && row.studentGuid && row.classId) {
       await db.insert(ksisChange).values({
         centreId,
@@ -1051,10 +1206,13 @@ export async function recordBotResult(centreId: string, r: BotResult): Promise<{
         cardDate: r.change.cardDate,
         cardRow: r.change.cardRow,
         cells: r.change.cells,
+        extras: r.extras && Object.keys(r.extras.wrote).length ? r.extras.wrote : null,
         backup: r.change.backup as object,
       });
     }
-    if (u) await addVersion(db, u, 'ksis_entered', status === 'entered' ? `Entered in KSIS: ${describePlan(r.plan)}` : describePlan(r.plan), 'KSIS bot');
+    const extrasText = r.extras ? describeExtras(r.extras.wrote) : '';
+    const what = status === 'entered' ? `Entered in KSIS: ${describePlan(r.plan)}` : describePlan(r.plan);
+    if (u) await addVersion(db, u, 'ksis_entered', extrasText ? `${what}; also ${extrasText}` : what, 'KSIS bot');
     if (u && r.plan.kind === 'write' && r.plan.remainder) await addRemainderRow(u, r.plan.remainder);
     // Each entry is evidence for its page's real date.
     if (u) await inferPageDates(centreId, u.uploadId, 'KSIS bot');
@@ -1208,6 +1366,42 @@ export async function retryKsisHeld(centreId: string, actor: string): Promise<nu
     }
   }
   return n;
+}
+
+/**
+ * The time-and-comment pass on a row already in KSIS. Recorded once: the row is not
+ * queued for it again, whatever happened. What the bot typed is added to the row's KSIS
+ * change (when the bot entered the grades too), so Undo clears it with the grades.
+ */
+export async function recordExtrasResult(centreId: string, r: { rowId: string; date: string } & ExtrasResult): Promise<{ ok: boolean; error?: string }> {
+  const row = await getRow(centreId, r.rowId).catch(() => null);
+  if (!row) return { ok: false, error: 'row not found' };
+  if (row.status !== 'entered' && row.status !== 'already_entered') return { ok: false, error: `row is ${row.status}, not in KSIS` };
+  if (row.ksisExtras) return { ok: false, error: 'time and comment already done for this row' };
+  const now = new Date();
+  const record: ExtrasRecord = { status: r.status, date: r.date, wrote: r.wrote, notes: r.notes, at: now.toISOString() };
+  const warnings = [...new Set([...((row.warnings as string[]) ?? []), ...r.notes])];
+  const [u] = await db.update(timesheetRow).set({ ksisExtras: record, warnings, updatedAt: now }).where(eq(timesheetRow.id, row.id)).returning();
+  if (Object.keys(r.wrote).length) {
+    const [change] = await db
+      .select()
+      .from(ksisChange)
+      .where(and(eq(ksisChange.rowId, row.id), eq(ksisChange.status, 'applied'), eq(ksisChange.cardDate, r.date)))
+      .orderBy(desc(ksisChange.createdAt))
+      .limit(1);
+    if (change) await db.update(ksisChange).set({ extras: { ...((change.extras as object) ?? {}), ...r.wrote } }).where(eq(ksisChange.id, change.id));
+  }
+  const text = describeExtras(r.wrote);
+  if (u) {
+    await addVersion(
+      db,
+      u,
+      'ksis_extras',
+      text ? `Added to KSIS on ${r.date}: ${text}` : `Time and comment not added on ${r.date}${r.notes.length ? `: ${r.notes.join('; ')}` : ''}`,
+      'KSIS bot',
+    );
+  }
+  return { ok: true };
 }
 
 export async function recordUndoResult(centreId: string, changeId: string, ok: boolean, note: string): Promise<void> {
