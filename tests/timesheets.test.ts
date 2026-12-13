@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { parseLevelSheet, parseMarks, parseMinutes, percentReadings, scoreColumn } from '@/lib/timesheets/notation';
 import { matchStudent, normaliseName, type RosterStudent } from '@/lib/timesheets/match';
-import { planEntry, type CardRow } from '@/lib/timesheets/plan';
+import { packetHolding, planEntry, type CardRow } from '@/lib/timesheets/plan';
 import { classifyRow, flagDuplicates, type RowFields } from '@/lib/timesheets/classify';
 
 // Cases come from the Mason West scan of 12/2/26, the instructor's notes on it, and
@@ -185,6 +185,34 @@ const at = (classDate: string, sheet: number, marks: string, extra: object = {})
   levelSheets: [{ level: 'C', sheet }],
   marks: parseMarks(marks),
   ...extra,
+});
+
+describe('older work found further back on the card', () => {
+  it('finds the one packet holding the sheet, and plans on it', () => {
+    expect(packetHolding(sampleCard(), [{ level: 'C', sheet: 152 }])).toEqual({ date: '2026-11-18' });
+    // Sheet date is weeks later; the found day is used, with a note saying so.
+    const plan = planEntry(sampleCard(), at('2026-12-30', 151, '-89-8', { foundDate: '2026-11-18' }));
+    expect(plan.kind).toBe('write');
+    if (plan.kind === 'write') {
+      expect(plan.date).toBe('2026-11-18');
+      expect(plan.warnings.join(' ')).toContain('Older work');
+    }
+  });
+
+  it('says when the card is already before the sheet, or holds it twice', () => {
+    expect(packetHolding(sampleCard(), [{ level: 'C', sheet: 170 }])).toBe('passed');
+    expect(packetHolding(sampleCard(), [{ level: 'D', sheet: 1 }])).toBe('none');
+    const twice = [...sampleCard(), { row: 4, date: '2026-11-21', ch: 'H', level: 'C', from: 151, to: 155, scores: Array<string | null>(10).fill(null) }];
+    expect(packetHolding(twice, [{ level: 'C', sheet: 152 }])).toBe('ambiguous');
+  });
+
+  it('never uses a found day for a student who is not certain', () => {
+    expect(planEntry(sampleCard(), at('2026-12-30', 151, '-89-8', { foundDate: '2026-11-18', strict: true })).kind).toBe('review');
+  });
+
+  it('keeps KSIS grades on an older packet that was already filled in', () => {
+    expect(planEntry(sampleCard(), at('2026-12-30', 131, '99---', { foundDate: '2026-11-20' })).kind).toBe('already_entered');
+  });
 });
 
 describe('planEntry', () => {

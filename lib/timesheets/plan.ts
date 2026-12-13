@@ -42,6 +42,11 @@ export type EntryInput = {
   marks: ParsedMarks;
   /** Set by the instructor who accepted "enter it on the day it was planned for". */
   targetDate?: string | null;
+  /**
+   * Set by the bot after looking further back on the score card: the only packet on it
+   * that holds the written sheet, for older work the usual window does not show.
+   */
+  foundDate?: string | null;
   /** Set by the instructor who confirmed the student did fewer sheets than planned. */
   allowPartial?: boolean;
   /**
@@ -132,24 +137,26 @@ export function planEntry(card: CardRow[], input: EntryInput): EntryPlan {
   // Where on the card could this be? A planned packet that contains the written sheet
   // (students can start partway through a packet), at the written level — or, for a
   // misread level, the sheet number alone on the sheet's own date.
-  type Option = { row: CardRow; start: number; how: 'date' | 'chosen' | 'nearby' | 'level' | 'far' | 'misread' | 'letter'; dist: number; read?: string };
+  type Option = { row: CardRow; start: number; how: 'date' | 'chosen' | 'found' | 'nearby' | 'level' | 'far' | 'misread' | 'letter'; dist: number; read?: string };
   const options: Option[] = [];
   const back = input.strict ? STRICT_BACK_DAYS : BACK_DAYS;
   const ahead = input.strict ? STRICT_AHEAD_DAYS : AHEAD_DAYS;
+  const pinned = input.targetDate || (input.strict ? null : input.foundDate) || null;
   for (const r of card) {
     if (r.from == null || r.to == null || used.has(r.date)) continue;
     const d = days(classDate, r.date);
-    if (input.targetDate ? r.date !== input.targetDate : d > ahead || -d > back) continue;
+    if (pinned ? r.date !== pinned : d > ahead || -d > back) continue;
     for (const ls of input.levelSheets) {
       if (ls.level !== '' && ls.level !== r.level) continue;
       // An uncertain student must match the packet's first sheet exactly (or, on the
       // sheet's own date, a sheet inside it).
       const ok = input.strict ? ls.sheet === r.from || (d === 0 && ls.sheet > r.from && ls.sheet <= r.to) : ls.sheet >= r.from && ls.sheet <= r.to;
       if (!ok) continue;
-      options.push({ row: r, start: ls.sheet, how: input.targetDate ? 'chosen' : d === 0 ? 'date' : 'nearby', dist: d });
+      options.push({ row: r, start: ls.sheet, how: input.targetDate ? 'chosen' : pinned ? 'found' : d === 0 ? 'date' : 'nearby', dist: d });
       break;
     }
   }
+  if (pinned && !input.targetDate && !options.length) return explainNoMatch(card, input);
   if (!options.length && input.trustSheetNumber && !input.targetDate) {
     for (const r of card) if (r.date === classDate && !used.has(r.date) && input.levelSheets.some((ls) => ls.sheet === r.from)) options.push({ row: r, start: r.from!, how: 'level', dist: 0 });
   }
@@ -166,6 +173,7 @@ export function planEntry(card: CardRow[], input: EntryInput): EntryPlan {
     const date = target.date;
     const warnings: string[] = [];
     if (how === 'chosen' && date !== classDate) warnings.push(`Entered on ${fmt(date)}, the day the instructor chose, not ${fmt(classDate)}`);
+    if (how === 'found') warnings.push(`Older work: ${target.level} ${target.from}–${target.to} is planned for ${fmt(date)}, the only packet on the score card with this sheet, so it goes on that row`);
     if (how === 'nearby') warnings.push(`${target.level} ${target.from}–${target.to} is planned for ${fmt(date)} (homework, or working ahead), so it goes on that row`);
     if (how === 'level') warnings.push(`The sheet's level did not match, but the sheet number is exactly ${target.level} ${target.from}, planned for this day`);
     if (how === 'far') warnings.push(`${target.level} ${target.from}–${target.to} is planned for ${fmt(date)}, ${Math.abs(days(classDate, date))} days from the sheet's date; it is the exact packet and its boxes were empty, so it goes there`);
@@ -247,6 +255,30 @@ export function planEntry(card: CardRow[], input: EntryInput): EntryPlan {
   }
   if (kept) return { kind: 'already_entered', row: kept.row, date: kept.date, warnings: [kept.reason] };
   return firstProblem ?? explainNoMatch(card, input);
+}
+
+/**
+ * Looking back through older parts of a score card for work the usual window does not
+ * show: the date of the one packet that holds the written sheet, `none` if this part of
+ * the card has none, `ambiguous` if more than one, and `passed` once the card is already
+ * before the sheet (every packet at that level ends below it), so there is no point going further.
+ */
+export function packetHolding(card: CardRow[], levelSheets: LevelSheet[]): { date: string } | 'none' | 'ambiguous' | 'passed' {
+  const hits = new Set<string>();
+  let sameLevel = 0;
+  let below = 0;
+  for (const r of card) {
+    if (r.from == null || r.to == null) continue;
+    for (const ls of levelSheets) {
+      if (ls.level === '' || ls.level !== r.level) continue;
+      sameLevel++;
+      if (r.to < ls.sheet) below++;
+      if (ls.sheet >= r.from && ls.sheet <= r.to) hits.add(r.date);
+    }
+  }
+  if (hits.size === 1) return { date: [...hits][0]! };
+  if (hits.size > 1) return 'ambiguous';
+  return sameLevel > 0 && below === sameLevel ? 'passed' : 'none';
 }
 
 /** Why no planned packet fits, in the instructor's terms, with the nearest planned day if there is one. */

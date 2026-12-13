@@ -47,7 +47,7 @@ import { chromium, type BrowserContext, type Page } from 'playwright';
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { planEntry, normaliseScore, type CardRow, type EntryPlan } from '../lib/timesheets/plan';
+import { planEntry, normaliseScore, packetHolding, type CardRow, type EntryPlan } from '../lib/timesheets/plan';
 import { hasExtras, planExtras, type ExtrasPlan } from '../lib/timesheets/extras';
 import type { ExtrasResult, QueueItem, UndoItem } from '../lib/timesheets/service';
 
@@ -678,6 +678,31 @@ async function showDate(page: Page, date: string): Promise<RawCard | null> {
   return null;
 }
 
+/** How many older stretches of the card (about 7 weeks each) to look through for older work. */
+const SEARCH_BACK_WINDOWS = 6;
+
+/**
+ * Older work (a packet done weeks before the sheet was scanned) is not on the part of the
+ * card KSIS shows. For a student we are sure of, step the card's date range back until a
+ * packet holding the written sheet turns up, and plan against that day — only when exactly
+ * one packet holds it. Changes only what the card shows, never data.
+ */
+async function searchBack(page: Page, item: QueueItem): Promise<{ raw: RawCard; plan: EntryPlan } | null> {
+  const start = new Date(`${item.input.classDate}T12:00:00Z`).getTime();
+  for (let w = 1; w <= SEARCH_BACK_WINDOWS; w++) {
+    const centre = new Date(start - w * 50 * 86_400_000).toISOString().slice(0, 10);
+    const raw = await showDate(page, centre);
+    if (!raw) return null;
+    const card = toCard(raw);
+    const found = packetHolding(card, item.input.levelSheets);
+    if (found === 'passed' || found === 'ambiguous') return null;
+    if (found === 'none') continue;
+    const plan = planEntry(card, { ...item.input, foundDate: found.date });
+    return plan.kind === 'review' ? null : { raw, plan };
+  }
+  return null;
+}
+
 /**
  * A KSIS toolbar button by its label. KSIS's tooltip library moves a button's title into
  * data-original-title once the page is up, so match either, and only the visible one
@@ -1110,6 +1135,24 @@ async function handleRow(page: Page, original: QueueItem, skipExtras?: string): 
       before = wider;
       widened = true;
       plan = planEntry(toCard(before), item.input);
+    }
+  }
+  // A sure student whose exact packet is on the card, just further off than usual: the
+  // only packet holding that sheet is the one meant.
+  if (plan.kind === 'review' && plan.suggestedDate && !item.input.strict && !item.input.targetDate) {
+    const found = packetHolding(toCard(before), item.input.levelSheets);
+    if (typeof found === 'object') {
+      const again = planEntry(toCard(before), { ...item.input, foundDate: found.date });
+      if (again.kind !== 'review') plan = again;
+    }
+  }
+  // A sure student whose sheet is not anywhere near the sheet's date: older work.
+  if (plan.kind === 'review' && plan.noMatch && !item.input.strict && !item.input.targetDate) {
+    const older = await searchBack(page, item);
+    if (older) {
+      before = older.raw;
+      plan = older.plan;
+      widened = true;
     }
   }
 

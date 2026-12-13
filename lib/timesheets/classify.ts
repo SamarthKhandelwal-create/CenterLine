@@ -168,11 +168,17 @@ export function classifyRow(
       shortlist = [...pool.values()]
         .filter(({ c }) => c.enrolment && c.nameScore >= SHORTLIST_NAME)
         .sort((a, b) => b.c.score - a.c.score)
-        .map(({ s, c }) => ({
+        .map(({ s, c }) => {
+          const r = readingsFor(levelTexts, s, c.enrolment!.level);
+          // Another level too: the KSIS check settles it (it needs that exact packet
+          // planned for the student), instead of the row waiting for a person first.
+          return { s, c, levelSheets: [...r.exact, ...r.repaired, ...r.otherLevel] };
+        })
+        .map(({ s, c, levelSheets }) => ({
           studentGuid: c.student.studentGuid,
           classId: c.enrolment!.classId,
           studentName: c.student.name,
-          levelSheets: readingsFor(levelTexts, s, c.enrolment!.level).exact.concat(readingsFor(levelTexts, s, c.enrolment!.level).repaired),
+          levelSheets,
           nameScore: Math.round(c.nameScore * 100) / 100,
           s,
         }))
