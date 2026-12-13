@@ -172,7 +172,7 @@ export default async function TimesheetUploadPage({ params }: { params: Promise<
       {sentElsewhere.map((s) => (
         <div key={s.name} className="rounded-md border border-sky-300 bg-sky-50 p-3 text-sm">
           Rows for <strong>{s.name}</strong> on {s.pages.length === 1 ? 'page' : 'pages'} {s.pages.join(', ')} of this scan
-          went to {s.name}, to be entered in its own KSIS. Switch to {s.name} in the bar at the top to see them.
+          went to {s.name}, to be entered in its own KSIS. Press Switch centre at the top and pick {s.name} to see them.
         </div>
       ))}
 

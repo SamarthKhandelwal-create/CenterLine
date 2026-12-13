@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import { cookies } from 'next/headers';
 import { signIn } from '@/lib/auth/sign-in';
+import { centresFor, landingAfterSignIn } from '@/lib/auth/centre-access';
 import { SESSION_COOKIE, SESSION_MAX_AGE, createSessionToken } from '@/lib/auth/session';
 import { env } from '@/lib/env';
 
@@ -67,5 +68,8 @@ export async function POST(request: Request) {
   const allowedForAssistant = /^\/(floor|emergency|kiosk)/.test(target);
   const destination = found.role === 'assistant' && !allowedForAssistant ? '/floor' : target;
 
-  return NextResponse.redirect(new URL(destination, request.url), 303);
+  // Someone who runs more than one centre picks one first, as if choosing which
+  // account to use; the chooser then sends her on to where she was going.
+  const centreCount = found.role === 'instructor' ? (await centresFor(found)).length : 1;
+  return NextResponse.redirect(new URL(landingAfterSignIn(found.role, centreCount, destination), request.url), 303);
 }

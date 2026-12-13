@@ -1,7 +1,7 @@
 import 'server-only';
-import { and, desc, eq, gte, isNull, lt } from 'drizzle-orm';
+import { and, desc, eq, gte, isNull, lt, or, sql, type SQL } from 'drizzle-orm';
 import { db as defaultDb, type Db } from '@/db';
-import { staffShift, user as userT } from '@/db/schema';
+import { staffShift, user as userT, userCentreAccess } from '@/db/schema';
 import type { StaffShift, UserRole } from '@/db/schema';
 
 export type ShiftRow = {
@@ -17,6 +17,19 @@ export type ShiftRow = {
   durationMinutes: number | null;
   endedByName: string | null;
 };
+
+/**
+ * The people who work at a centre: its own accounts, plus an owner's login that was
+ * given this centre too (user_centre_access). That login has no account of its own
+ * here, but she still clocks in on this centre's kiosk and shows on its staff list,
+ * just as her separate account did before the logins were merged.
+ */
+export function worksAt(centreId: string): SQL {
+  return or(
+    eq(userT.centreId, centreId),
+    sql`${userT.id} in (select ${userCentreAccess.userId} from ${userCentreAccess} where ${userCentreAccess.centreId} = ${centreId})`,
+  )!;
+}
 
 /** The signed-in person's open shift, or null if they are not clocked in. */
 export async function currentShift(
@@ -110,9 +123,9 @@ export async function staffShiftStatus(
     .from(userT)
     .leftJoin(
       staffShift,
-      and(eq(staffShift.userId, userT.id), isNull(staffShift.endedAt)),
+      and(eq(staffShift.userId, userT.id), isNull(staffShift.endedAt), eq(staffShift.centreId, centreId)),
     )
-    .where(eq(userT.centreId, centreId))
+    .where(worksAt(centreId))
     .orderBy(userT.name);
 
   return rows;
@@ -157,7 +170,7 @@ export async function shiftsInRange(
     const people = await db
       .select({ id: userT.id, name: userT.name })
       .from(userT)
-      .where(eq(userT.centreId, centreId));
+      .where(worksAt(centreId));
     for (const p of people) closerNames.set(p.id, p.name);
   }
 
