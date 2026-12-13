@@ -5,7 +5,7 @@ import { staffShift, user as userT } from '@/db/schema';
 import type { UserRole } from '@/db/schema';
 import { toCsv } from '@/lib/csv';
 import { formatDuration, formatLocalDate, formatLocalTime } from '@/lib/time/centre-time';
-import { shiftsInRange } from './shifts';
+import { shiftsInRange, worksAt } from './shifts';
 
 export type StaffExportRow = {
   name: string;
@@ -28,7 +28,7 @@ export async function staffForExport(centreId: string, db: Db = defaultDb): Prom
   const people = await db
     .select({ id: userT.id, name: userT.name, email: userT.email, role: userT.role })
     .from(userT)
-    .where(eq(userT.centreId, centreId))
+    .where(worksAt(centreId))
     .orderBy(userT.name);
 
   // Aggregated in one grouped pass rather than by pulling every shift into memory — a

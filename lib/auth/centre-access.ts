@@ -109,6 +109,16 @@ export function pathAfterSwitch(from: string | null | undefined): string {
   return kept.length ? `/${kept.join('/')}` : '/floor';
 }
 
+/**
+ * Where sign-in lands. Someone who runs more than one centre picks one first, as if
+ * choosing which account to use (app/choose-centre), and is then sent on to
+ * `destination`. Everyone else goes straight there, as before.
+ */
+export function landingAfterSignIn(role: User['role'], centreCount: number, destination: string): string {
+  if (role !== 'instructor' || centreCount < 2) return destination;
+  return destination === '/floor' ? '/choose-centre' : `/choose-centre?next=${encodeURIComponent(destination)}`;
+}
+
 /** "Kumon of Mason West" reads as "Mason West" in the header, where space is short. */
 export function shortCentreName(name: string): string {
   const short = name.replace(/^\s*kumon\s+(of\s+)?/i, '').trim();

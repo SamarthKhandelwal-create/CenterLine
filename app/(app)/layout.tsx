@@ -1,8 +1,7 @@
 import Link from 'next/link';
 import { requireSession } from '@/lib/auth/current-user';
-import { centresFor, shortCentreName } from '@/lib/auth/centre-access';
+import { centresFor } from '@/lib/auth/centre-access';
 import { Button } from '@/components/ui/button';
-import { CentreSwitcher } from '@/components/centre-switcher';
 
 const INSTRUCTOR_NAV = [
   { href: '/floor', label: 'Floor' },
@@ -22,8 +21,9 @@ const ASSISTANT_NAV = [{ href: '/floor', label: 'Floor' }] as const;
 export default async function AppLayout({ children }: { children: React.ReactNode }) {
   const { user, centre } = await requireSession();
   const nav = user.role === 'instructor' ? INSTRUCTOR_NAV : ASSISTANT_NAV;
-  // Only someone given a second centre sees the switcher; everyone else's header is
-  // exactly as it was.
+  // Someone who runs more than one centre works in one at a time, as if each were its
+  // own account; "Switch centre" takes her back to the chooser she saw at sign-in.
+  // Everyone else's header is exactly as it was.
   const centres = await centresFor(user);
 
   return (
@@ -60,6 +60,14 @@ export default async function AppLayout({ children }: { children: React.ReactNod
               </Button>
             </Link>
             <span className="hidden text-sm text-muted-foreground sm:inline">{centre.name}</span>
+            {centres.length > 1 && (
+              <Link
+                href="/choose-centre"
+                className="text-sm font-medium text-primary underline-offset-4 hover:underline"
+              >
+                Switch centre
+              </Link>
+            )}
             <form method="post" action="/api/auth/logout">
               <Button type="submit" variant="ghost" size="sm">
                 Sign out
@@ -67,14 +75,6 @@ export default async function AppLayout({ children }: { children: React.ReactNod
             </form>
           </div>
         </div>
-        {centres.length > 1 && (
-          <div className="border-t bg-muted/40">
-            <CentreSwitcher
-              activeId={centre.id}
-              centres={centres.map((c) => ({ id: c.id, label: shortCentreName(c.name) }))}
-            />
-          </div>
-        )}
       </header>
       <main className="mx-auto max-w-[1600px] p-4">{children}</main>
     </div>

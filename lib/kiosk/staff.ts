@@ -2,7 +2,7 @@ import 'server-only';
 import { and, eq } from 'drizzle-orm';
 import { db as defaultDb, type Db } from '@/db';
 import { user as userT } from '@/db/schema';
-import { clockIn, clockOut, currentShift } from '@/lib/staff/shifts';
+import { clockIn, clockOut, currentShift, worksAt } from '@/lib/staff/shifts';
 import type { Centre } from '@/db/schema';
 
 export type StaffShiftOutcome =
@@ -35,14 +35,22 @@ export async function toggleStaffShift(
   const rows = await db
     .select({ id: userT.id, name: userT.name })
     .from(userT)
-    .where(and(eq(userT.id, args.userId), eq(userT.centreId, args.centre.id)))
+    .where(and(eq(userT.id, args.userId), worksAt(args.centre.id)))
     .limit(1);
 
   const found = rows[0];
   if (!found) return { ok: false };
 
   const at = args.at ?? new Date();
-  const open = await currentShift(found.id, db);
+  let open = await currentShift(found.id, db);
+
+  // Someone who works at two centres has one shift at a time. A shift still open at
+  // the other centre was forgotten there; tapping in here ends it, the same as the
+  // next tap ends a forgotten shift at one centre, and starts one here.
+  if (open && open.centreId !== args.centre.id) {
+    await clockOut({ shiftId: open.id, centreId: open.centreId, byUserId: found.id, at: args.at ?? new Date() }, db);
+    open = null;
+  }
 
   if (open) {
     const ended = await clockOut(

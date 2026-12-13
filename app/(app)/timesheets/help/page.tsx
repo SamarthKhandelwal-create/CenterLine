@@ -66,12 +66,12 @@ export default async function TimesheetsHelpPage() {
           </li>
         </ol>
         <Tip>
-          <strong>Two centres in one scan.</strong> If your login has both centres (the <strong>Centre</strong> bar under
-          the top menu shows them), you can scan both centres&apos; sheets into one PDF and upload it from either centre.
+          <strong>Two centres in one scan.</strong> If your login has both centres (you choose one when you sign in, and
+          <strong>Switch centre</strong> at the top changes it), you can scan both centres&apos; sheets into one PDF and upload it from either centre.
           Write the centre&apos;s name at the top of every sheet — “Mason West”, “North”, “Liberty North” are all fine.
           Each page goes to the centre named on it, is matched against that centre&apos;s KSIS students, and is entered
           by that centre&apos;s own KSIS session (one centre after the other). The scan&apos;s page tells you which pages
-          went to the other centre; switch centre in the bar at the top to see them. A page with no readable centre name
+          went to the other centre; press <strong>Switch centre</strong> at the top to see them. A page with no readable centre name
           stays at the centre you uploaded from, and its rows wait under <strong>Needs you</strong> marked{' '}
           <em>Centre not clear</em>.
         </Tip>

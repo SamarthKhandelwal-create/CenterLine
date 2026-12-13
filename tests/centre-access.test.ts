@@ -6,6 +6,7 @@ import { signIn } from '@/lib/auth/sign-in';
 import {
   canUseCentre,
   centresFor,
+  landingAfterSignIn,
   pathAfterSwitch,
   resolveSession,
   shortCentreName,
@@ -154,5 +155,18 @@ describe('landing after a switch', () => {
     expect(shortCentreName('Kumon of Mason West')).toBe('Mason West');
     expect(shortCentreName('Kumon of Liberty Township - North')).toBe('Liberty Township - North');
     expect(shortCentreName('Test Centre')).toBe('Test Centre');
+  });
+});
+
+describe('choosing a centre at sign-in', () => {
+  it('sends a login with two centres to the chooser first', () => {
+    expect(landingAfterSignIn('instructor', 2, '/floor')).toBe('/choose-centre');
+    expect(landingAfterSignIn('instructor', 2, '/timesheets')).toBe('/choose-centre?next=%2Ftimesheets');
+  });
+
+  it('sends everyone else straight on, as before', () => {
+    expect(landingAfterSignIn('instructor', 1, '/floor')).toBe('/floor');
+    expect(landingAfterSignIn('assistant', 2, '/floor')).toBe('/floor');
+    expect(landingAfterSignIn('instructor', 1, '/students')).toBe('/students');
   });
 });
