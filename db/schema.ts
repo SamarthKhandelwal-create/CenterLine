@@ -66,6 +66,33 @@ export const user = pgTable(
 );
 
 /**
+ * Other centres an account may work in, besides its own (`user.centre_id`).
+ *
+ * One owner runs two centres and wants one sign-in for both. Her account still belongs
+ * to one centre — that never changes, so staff lists, the kiosk and every account that
+ * has no rows here behave exactly as before. A row here lets the account switch to
+ * another centre from the header; the switch is checked against this table on every
+ * request (lib/auth/centre-access.ts), so deleting a row takes the access away at once.
+ *
+ * Granted only by scripts/link-centres.ts, run by a person — there is no screen for it.
+ */
+export const userCentreAccess = pgTable(
+  'user_centre_access',
+  {
+    userId: uuid('user_id')
+      .notNull()
+      .references(() => user.id, { onDelete: 'cascade' }),
+    centreId: uuid('centre_id')
+      .notNull()
+      .references(() => centre.id, { onDelete: 'cascade' }),
+    /** Who ran the link, for the record. */
+    grantedBy: text('granted_by').notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [primaryKey({ columns: [t.userId, t.centreId] })],
+);
+
+/**
  * Single-use password reset tokens, emailed to the address on the account.
  *
  * Only the HMAC is stored, the same posture as `credential.token_hash` — a leaked
@@ -671,3 +698,4 @@ export type KsisChange = typeof ksisChange.$inferSelect;
 export type KsisJob = typeof ksisJob.$inferSelect;
 export type RosterSync = typeof rosterSync.$inferSelect;
 export type TimesheetRowVersion = typeof timesheetRowVersion.$inferSelect;
+export type UserCentreAccess = typeof userCentreAccess.$inferSelect;

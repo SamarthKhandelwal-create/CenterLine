@@ -65,6 +65,16 @@ export default async function TimesheetsHelpPage() {
             <strong>Needs you</strong> (see section 4) — each row you fix goes into KSIS within seconds.
           </li>
         </ol>
+        <Tip>
+          <strong>Two centres in one scan.</strong> If your login has both centres (the <strong>Centre</strong> bar under
+          the top menu shows them), you can scan both centres&apos; sheets into one PDF and upload it from either centre.
+          Write the centre&apos;s name at the top of every sheet — “Mason West”, “North”, “Liberty North” are all fine.
+          Each page goes to the centre named on it, is matched against that centre&apos;s KSIS students, and is entered
+          by that centre&apos;s own KSIS session (one centre after the other). The scan&apos;s page tells you which pages
+          went to the other centre; switch centre in the bar at the top to see them. A page with no readable centre name
+          stays at the centre you uploaded from, and its rows wait under <strong>Needs you</strong> marked{' '}
+          <em>Centre not clear</em>.
+        </Tip>
       </Section>
 
       <Section id="what-happens" title="3. What CenterLine decides on its own">
@@ -250,6 +260,7 @@ export default async function TimesheetsHelpPage() {
           <li>Always write the full sheet number: 2A161 and 2A16 are different worksheets.</li>
           <li>The subject (M/R) left blank.</li>
           <li>Several students on one line, or a name written in the level column.</li>
+          <li>When both centres&apos; sheets go in one scan: no centre name at the top of the sheet.</li>
         </ul>
         <p>
           Crossing off a student&apos;s name means it is already in KSIS: CenterLine skips those rows. Packets of any
@@ -308,6 +319,7 @@ export default async function TimesheetsHelpPage() {
             ['Everything says “check the reporting month”', 'KSIS is set to a different month from the sheets. Change the reporting month in KSIS.'],
             ['A student is always “Not in KSIS”', 'Check the spelling in KSIS. If they are enrolled under a different name, pick them once under Fix.'],
             ['Reading failed for a page', 'Upload the scan again; if one page is very faint, rescan it.'],
+            ['Rows say “Centre not clear”', 'The top of that page did not clearly name one of your centres. If the page is this centre’s, use Fix to confirm each student. If it is the other centre’s, press Ignore on its rows, write the centre name at the top, and upload that page again.'],
             ['A time or comment is not in KSIS', 'Open the row’s History: it says why (KSIS already had one, or the time was not clear). Type it in KSIS by hand if needed.'],
             ['Sessions keep stopping straight away', 'Something on the centre computer is broken; the helper’s window says so. Run the installer again (section 5b), then double-click the Desktop shortcut.'],
           ]}

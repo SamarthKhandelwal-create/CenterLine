@@ -30,6 +30,7 @@ const Row = z.object({
 });
 
 const Page = z.object({
+  centreName: z.string().describe('The centre name printed or written at the top of the page (e.g. "Mason West", "Liberty Twp North"), exactly as written; "" if there is none'),
   assistantName: z.string().describe('"" if blank'),
   dateWritten: z.string().describe('Date field exactly as written, "" if blank'),
   rows: z.array(Row),
@@ -49,7 +50,8 @@ Copy exactly what is written; do not correct, complete or infer anything.
 - If a value is crossed out and rewritten, give the rewritten value and set levelSheetCorrected for that field.
 - List in "unclear" any field you are not confident about. It is far better to flag a field than to guess it.
 - If a student's name is crossed or struck through, still transcribe the row and set nameStruckThrough (give the name if you can still read it).
-- Skip rows that are completely empty.`;
+- Skip rows that are completely empty.
+- At the top of the page the centre's name may be printed or handwritten (e.g. "Mason West", "North"). Copy it into centreName exactly as written; "" if there is none. Do not guess it from anything else.`;
 
 let client: Anthropic | null = null;
 function anthropic(): Anthropic {

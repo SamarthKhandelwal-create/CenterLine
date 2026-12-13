@@ -12,8 +12,9 @@ import {
   timesheetUnmatched,
   timesheetUpload,
 } from '@/db/schema';
-import type { TimesheetRow } from '@/db/schema';
+import type { TimesheetRow, TimesheetUpload } from '@/db/schema';
 import { alignReadings } from './align';
+import { centreUnsureNote, isCentreUnsureNote, placePage, type CentreOption } from './centre-name';
 import { classifyRow, flagDuplicates, type Aliases, type RowFields, type ShortlistEntry } from './classify';
 import { extractPage, splitPdf, timesheetCheckModel, timesheetModel, type ExtractedPage, type ExtractedRow } from './extract';
 import { nameSimilarity, normaliseName, type RosterStudent } from './match';
@@ -205,6 +206,42 @@ export async function applyTransfers(centreId: string, actor = 'CenterLine'): Pr
   return { count, centres: [...centres] };
 }
 
+/**
+ * The scan at another centre that holds rows from `upload`, made the first time it is
+ * needed: the same PDF, named "From <centre> (<id>): <file>". Rows moved by the
+ * other-centre list and pages of a combined scan share it.
+ */
+async function siblingUpload(
+  ex: Exec,
+  upload: TimesheetUpload,
+  fromName: string,
+  targetCentreId: string,
+  uploadedBy: string | null,
+  fresh: { datesWritten?: string[]; pageCount?: number } = {},
+): Promise<string | null> {
+  const fileName = `From ${fromName} (${upload.id.slice(0, 8)}): ${upload.fileName}`;
+  const [found] = await ex
+    .select({ id: timesheetUpload.id })
+    .from(timesheetUpload)
+    .where(and(eq(timesheetUpload.centreId, targetCentreId), eq(timesheetUpload.fileName, fileName)));
+  if (found) return found.id;
+  const [made] = await ex
+    .insert(timesheetUpload)
+    .values({
+      centreId: targetCentreId,
+      uploadedBy,
+      fileName,
+      pdf: upload.pdf,
+      pageCount: fresh.pageCount ?? upload.pageCount,
+      classDate: upload.classDate,
+      datesWritten: fresh.datesWritten ?? upload.datesWritten,
+      model: upload.model,
+      status: 'done',
+    })
+    .returning({ id: timesheetUpload.id });
+  return made?.id ?? null;
+}
+
 async function moveRow(row: TimesheetRow, targetCentreId: string, actor: string) {
   const [[src], [dst], [upload]] = await Promise.all([
     db.select({ name: centreT.name }).from(centreT).where(eq(centreT.id, row.centreId)),
@@ -212,32 +249,12 @@ async function moveRow(row: TimesheetRow, targetCentreId: string, actor: string)
     db.select().from(timesheetUpload).where(eq(timesheetUpload.id, row.uploadId)),
   ]);
   if (!src || !dst || !upload) return;
-  const fileName = `From ${src.name} (${upload.id.slice(0, 8)}): ${upload.fileName}`;
-  let [dest] = await db
-    .select({ id: timesheetUpload.id })
-    .from(timesheetUpload)
-    .where(and(eq(timesheetUpload.centreId, targetCentreId), eq(timesheetUpload.fileName, fileName)));
-  if (!dest) {
-    [dest] = await db
-      .insert(timesheetUpload)
-      .values({
-        centreId: targetCentreId,
-        uploadedBy: null,
-        fileName,
-        pdf: upload.pdf,
-        pageCount: upload.pageCount,
-        classDate: upload.classDate,
-        datesWritten: upload.datesWritten,
-        model: upload.model,
-        status: 'done',
-      })
-      .returning({ id: timesheetUpload.id });
-  }
-  if (!dest) return;
+  const destId = await siblingUpload(db, upload, src.name, targetCentreId, null);
+  if (!destId) return;
   const [copy] = await db
     .insert(timesheetRow)
     .values({
-      uploadId: dest.id,
+      uploadId: destId,
       centreId: targetCentreId,
       page: row.page,
       line: row.line,
@@ -392,13 +409,26 @@ async function addVersion(ex: Exec, row: TimesheetRow, action: string, summary: 
 
 // ─── Reading a scan ──────────────────────────────────────────────────────────────
 
+/** Where a combined scan's pages went, other than the centre it was uploaded at. */
+export type RoutedPages = { centreId: string; centreName: string; uploadId: string; pages: number[] };
+
 /**
  * Reads every page of an upload and stores one row per handwritten line, classified.
  * A page that fails is reported on the upload; the others still land.
+ *
+ * `centres`: every centre the uploader works in (lib/auth/centre-access.ts), when more
+ * than one. Then one scan may hold both centres' sheets, and each page goes to the
+ * centre named at its top: its rows are matched against that centre's KSIS students
+ * and filed under a scan at that centre (same PDF), where that centre's own KSIS
+ * session enters them. A page whose centre cannot be told stays here, held with a note.
  */
-export async function processUpload(uploadId: string): Promise<void> {
+export async function processUpload(uploadId: string, opts: { centres?: CentreOption[] } = {}): Promise<{ routed: RoutedPages[] }> {
   const [upload] = await db.select().from(timesheetUpload).where(eq(timesheetUpload.id, uploadId));
   if (!upload) throw new Error('Upload not found');
+  const [own] = await db.select({ id: centreT.id, name: centreT.name }).from(centreT).where(eq(centreT.id, upload.centreId));
+  const uploadCentre: CentreOption = own ?? { id: upload.centreId, name: 'this centre' };
+  // Only centres the uploader really has, and always including this one.
+  const centres = opts.centres && opts.centres.some((c) => c.id === upload.centreId) ? opts.centres : [uploadCentre];
 
   const pages = await splitPdf(readPdf(upload.pdf));
   const hints = await readingHints(upload.centreId);
@@ -430,7 +460,17 @@ export async function processUpload(uploadId: string): Promise<void> {
     }),
   );
 
-  const [roster, aliases, nonStudents] = await Promise.all([loadRoster(upload.centreId), loadAliases(upload.centreId), loadNonStudents(upload.centreId)]);
+  // Which centre each page is for, then each of those centres' KSIS students.
+  const places = results.map((res) => (res.ok ? placePage([res.page.centreName, res.second?.centreName], uploadCentre, centres) : null));
+  const used = [...new Set([upload.centreId, ...places.flatMap((p) => (p ? [p.centre.id] : []))])];
+  const lookups = new Map(
+    await Promise.all(
+      used.map(async (id) => {
+        const [roster, aliases, nonStudents] = await Promise.all([loadRoster(id), loadAliases(id), loadNonStudents(id)]);
+        return [id, { roster, aliases, nonStudents }] as const;
+      }),
+    ),
+  );
   const failed: string[] = [];
   let inputTokens = 0;
   let outputTokens = 0;
@@ -466,13 +506,22 @@ export async function processUpload(uploadId: string): Promise<void> {
     const pageDate = parseWrittenDate(res.page.dateWritten, year) ?? (res.second ? parseWrittenDate(res.second.dateWritten, year) : null) ?? nearestDate(i);
     const kept = res.page.rows.filter((raw) => raw.name.trim() || raw.levelSheet.trim() || raw.marks.trim());
     const partners = res.second ? alignReadings(kept, res.second.rows) : kept.map(() => null);
+    const place = places[i]!;
+    const { roster, aliases, nonStudents } = lookups.get(place.centre.id)!;
+    const unsure = place.unsure ? centreUnsureNote(place.written, uploadCentre.name) : null;
     kept.forEach((raw, k) => {
       const secondRead = partners[k] ?? null;
       const base = { raw, secondRead, levelSheet: null, marks: null, subject: null, allPerfect: raw.marksIsSingleLine };
       const c = classifyRow(fieldsOf(base), roster, null, aliases, secondFieldsOf(base), nonStudents);
+      // A page that might be the other centre's waits for a person, whatever its rows say.
+      if (unsure) {
+        c.issues = [unsure, ...c.issues];
+        if (c.status === 'ready') c.status = 'needs_review';
+      }
       toInsert.push({
+        // Replaced below for pages that belong to another centre.
         uploadId,
-        centreId: upload.centreId,
+        centreId: place.centre.id,
         page: i + 1,
         line: raw.line,
         raw,
@@ -510,9 +559,32 @@ export async function processUpload(uploadId: string): Promise<void> {
     target.issues = d.issues;
   });
 
+  const routed: RoutedPages[] = [];
   await db.transaction(async (tx) => {
+    // Pages for another centre are filed under a scan at that centre: the same PDF,
+    // named after where it came from, so its rows have a home in that centre's lists.
+    // Only centres that received rows: a blank page headed "Mason" makes no scan there.
+    const receiving = [...new Set(toInsert.map((r) => r.centreId))].filter((id) => id !== upload.centreId);
+    for (const centreId of receiving) {
+      const target = centres.find((c) => c.id === centreId)!;
+      const siblingId = await siblingUpload(tx, upload, uploadCentre.name, centreId, upload.uploadedBy, { datesWritten, pageCount: pages.length });
+      if (!siblingId) continue;
+      const pageNos = new Set<number>();
+      for (const r of toInsert) {
+        if (r.centreId !== centreId) continue;
+        r.uploadId = siblingId;
+        pageNos.add(r.page);
+      }
+      routed.push({ centreId, centreName: target.name, uploadId: siblingId, pages: [...pageNos].sort((a, b) => a - b) });
+    }
     const inserted = toInsert.length ? await tx.insert(timesheetRow).values(toInsert).returning() : [];
-    for (const r of inserted) await addVersion(tx, r, 'read', 'Read from the scan', `Claude (${timesheetModel()})`);
+    for (const r of inserted) {
+      const summary =
+        r.centreId === upload.centreId
+          ? 'Read from the scan'
+          : `Read from a scan uploaded at ${uploadCentre.name}; the page is headed "${places[r.page - 1]?.written ?? ''}"`;
+      await addVersion(tx, r, 'read', summary, `Claude (${timesheetModel()})`);
+    }
     const unmatched = inserted.filter((r) => r.status === 'unmatched');
     if (unmatched.length) {
       await tx.insert(timesheetUnmatched).values(unmatched.map((r) => unmatchedValues(r, upload.classDate))).onConflictDoNothing();
@@ -531,7 +603,8 @@ export async function processUpload(uploadId: string): Promise<void> {
       .where(eq(timesheetUpload.id, uploadId));
   });
   // Another centre's students on this centre's sheet go to that centre.
-  await applyTransfers(upload.centreId);
+  for (const id of used) await applyTransfers(id);
+  return { routed };
 }
 
 function unmatchedValues(r: TimesheetRow, classDate: string) {
@@ -587,7 +660,11 @@ async function reclassify(row: TimesheetRow, edit: RowEdit, action: string, summ
     .select()
     .from(timesheetRow)
     .where(and(eq(timesheetRow.uploadId, row.uploadId), inArray(timesheetRow.status, ['ready', 'needs_review', 'entered', 'already_entered'])));
-  const me = { id: row.id, day: row.classDate ?? '', studentGuid: c.studentGuid, subject: c.subject as string | null, levelSheet: fieldsOf(merged).levelSheet, status: c.status as string, issues: c.issues };
+  // "Centre not clear" stays until a person changes the row: an automatic re-check
+  // cannot tell whose sheet it is any better than the first reading could.
+  const kept = Object.keys(edit).length === 0 ? (row.issues as string[]).filter(isCentreUnsureNote) : [];
+  const status = kept.length && c.status === 'ready' ? 'needs_review' : c.status;
+  const me = { id: row.id, day: row.classDate ?? '', studentGuid: c.studentGuid, subject: c.subject as string | null, levelSheet: fieldsOf(merged).levelSheet, status: status as string, issues: [...kept, ...c.issues] };
   flagDuplicates([
     me,
     ...siblings

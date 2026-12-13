@@ -4,6 +4,7 @@ import { and, asc, desc, eq, inArray } from 'drizzle-orm';
 import { db } from '@/db';
 import { ksisChange, timesheetRow, timesheetRowVersion, timesheetUpload } from '@/db/schema';
 import { requireInstructor } from '@/lib/auth/current-user';
+import { centresFor, shortCentreName } from '@/lib/auth/centre-access';
 import { loadRoster, fieldsOf } from '@/lib/timesheets/service';
 import type { ExtractedRow } from '@/lib/timesheets/extract';
 import type { Candidate } from '@/lib/timesheets/classify';
@@ -30,7 +31,7 @@ const SECTIONS: { status: string; title: string; blurb: string }[] = [
 ];
 
 export default async function TimesheetUploadPage({ params }: { params: Promise<{ id: string }> }) {
-  const { centre } = await requireInstructor();
+  const { centre, user } = await requireInstructor();
   const { id } = await params;
   const [upload] = await db
     .select()
@@ -111,6 +112,33 @@ export default async function TimesheetUploadPage({ params }: { params: Promise<
   const needsYou = count('needs_review');
   const written = [...new Set((upload.datesWritten as string[]).filter(Boolean))];
 
+  // A combined scan: pages headed with the owner's other centre went to that centre.
+  // Looked up only among centres this account has, by the name such a scan is filed under.
+  const others = (await centresFor(user)).filter((c) => c.id !== centre.id);
+  const siblings = others.length
+    ? await db
+        .select({ id: timesheetUpload.id, centreId: timesheetUpload.centreId })
+        .from(timesheetUpload)
+        .where(
+          and(
+            inArray(timesheetUpload.centreId, others.map((c) => c.id)),
+            eq(timesheetUpload.fileName, `From ${centre.name} (${upload.id.slice(0, 8)}): ${upload.fileName}`),
+          ),
+        )
+    : [];
+  const sentRows = siblings.length
+    ? await db
+        .selectDistinct({ uploadId: timesheetRow.uploadId, page: timesheetRow.page })
+        .from(timesheetRow)
+        .where(inArray(timesheetRow.uploadId, siblings.map((s) => s.id)))
+    : [];
+  const sentElsewhere = siblings
+    .map((s) => ({
+      name: shortCentreName(others.find((c) => c.id === s.centreId)?.name ?? ''),
+      pages: sentRows.filter((r) => r.uploadId === s.id).map((r) => r.page).sort((a, b) => a - b),
+    }))
+    .filter((s) => s.pages.length > 0);
+
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-start justify-between gap-3">
@@ -140,6 +168,13 @@ export default async function TimesheetUploadPage({ params }: { params: Promise<
           </div>
         </div>
       </div>
+
+      {sentElsewhere.map((s) => (
+        <div key={s.name} className="rounded-md border border-sky-300 bg-sky-50 p-3 text-sm">
+          Rows for <strong>{s.name}</strong> on {s.pages.length === 1 ? 'page' : 'pages'} {s.pages.join(', ')} of this scan
+          went to {s.name}, to be entered in its own KSIS. Switch to {s.name} in the bar at the top to see them.
+        </div>
+      ))}
 
       {total > 0 && (
         <div className="grid gap-3 sm:grid-cols-4">
