@@ -679,7 +679,12 @@ async function showDate(page: Page, date: string): Promise<RawCard | null> {
 }
 
 /** How many older stretches of the card (about 7 weeks each) to look through for older work. */
-const SEARCH_BACK_WINDOWS = 6;
+const SEARCH_BACK_WINDOWS = 1;
+/**
+ * Older work is accepted at most this far before the sheet's date. Further back, an
+ * empty packet is more likely one the student skipped than the one on the paper.
+ */
+const SEARCH_BACK_DAYS = 60;
 
 /**
  * Older work (a packet done weeks before the sheet was scanned) is not on the part of the
@@ -697,6 +702,7 @@ async function searchBack(page: Page, item: QueueItem): Promise<{ raw: RawCard; 
     const found = packetHolding(card, item.input.levelSheets);
     if (found === 'passed' || found === 'ambiguous') return null;
     if (found === 'none') continue;
+    if (start - new Date(`${found.date}T12:00:00Z`).getTime() > SEARCH_BACK_DAYS * 86_400_000) return null;
     const plan = planEntry(card, { ...item.input, foundDate: found.date });
     return plan.kind === 'review' ? null : { raw, plan };
   }
@@ -1141,7 +1147,8 @@ async function handleRow(page: Page, original: QueueItem, skipExtras?: string): 
   // only packet holding that sheet is the one meant.
   if (plan.kind === 'review' && plan.suggestedDate && !item.input.strict && !item.input.targetDate) {
     const found = packetHolding(toCard(before), item.input.levelSheets);
-    if (typeof found === 'object') {
+    const backDays = typeof found === 'object' ? (Date.parse(item.input.classDate) - Date.parse(found.date)) / 86_400_000 : Infinity;
+    if (typeof found === 'object' && backDays <= SEARCH_BACK_DAYS && backDays >= -14) {
       const again = planEntry(toCard(before), { ...item.input, foundDate: found.date });
       if (again.kind !== 'review') plan = again;
     }
