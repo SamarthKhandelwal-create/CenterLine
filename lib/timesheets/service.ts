@@ -513,10 +513,21 @@ export async function processUpload(uploadId: string, opts: { centres?: CentreOp
 
   // A page without a readable date takes the nearest dated page's date (the earlier one
   // first): a scan's pages are in order, and the upload day is usually not a class day.
-  const yearOf = Number(upload.classDate.slice(0, 4));
-  const ownDates = results.map((res) =>
-    res.ok ? (parseWrittenDate(res.page.dateWritten, yearOf) ?? (res.second ? parseWrittenDate(res.second.dateWritten, yearOf) : null)) : null,
-  );
+  // A written date is believed only if it is a plausible class day for this scan: at most
+  // 45 days before the upload and not after it. A scribbled-over Date box once read as
+  // 4/14 on sheets scanned on 12/13 and put a grade on an April row of the Score Card;
+  // such a page now takes its neighbours' date instead, like an undated page.
+  const uploadedOn = new Date(upload.createdAt).toISOString().slice(0, 10);
+  const plausibleDate = (written: string | undefined | null): string | null => {
+    if (!written) return null;
+    let d = parseWrittenDate(written, Number(uploadedOn.slice(0, 4)));
+    // "12/8" read in early January is last December.
+    if (d && d > uploadedOn && !/\d{1,2}\D+\d{1,2}\D+\d{2,4}/.test(written)) d = parseWrittenDate(written, Number(uploadedOn.slice(0, 4)) - 1);
+    if (!d) return null;
+    const daysBefore = (Date.parse(uploadedOn) - Date.parse(d)) / 86_400_000;
+    return daysBefore >= -1 && daysBefore <= 45 ? d : null;
+  };
+  const ownDates = results.map((res) => (res.ok ? (plausibleDate(res.page.dateWritten) ?? plausibleDate(res.second?.dateWritten)) : null));
   const nearestDate = (i: number): string | null => {
     for (let k = 1; k < ownDates.length; k++) {
       if (ownDates[i - k]) return ownDates[i - k]!;
@@ -535,8 +546,7 @@ export async function processUpload(uploadId: string, opts: { centres?: CentreOp
     outputTokens += res.usage.outputTokens;
     datesWritten.push(res.page.dateWritten);
     // A scan can hold several days; each page is entered against its own date.
-    const year = Number(upload.classDate.slice(0, 4));
-    const pageDate = parseWrittenDate(res.page.dateWritten, year) ?? (res.second ? parseWrittenDate(res.second.dateWritten, year) : null) ?? nearestDate(i);
+    const pageDate = ownDates[i] ?? nearestDate(i);
     const kept = res.page.rows.filter((raw) => raw.name.trim() || raw.levelSheet.trim() || raw.marks.trim());
     const partners = res.second ? alignReadings(kept, res.second.rows) : kept.map(() => null);
     const place = places[i]!;
@@ -1367,13 +1377,28 @@ async function addRemainderRow(row: TimesheetRow, rest: { levelSheet: string; da
   if (copy) await reclassify(copy, {}, 'carried_over', `The sheets after the end of the previous packet, carried on to ${rest.levelSheet} on ${rest.date}`, 'KSIS bot');
 }
 
-/** Rows from pages with no readable date get the nearest dated page's date (scans read before that rule). */
+/**
+ * Rows from pages with no readable date get the nearest dated page's date (scans read
+ * before that rule). So do pages whose date cannot be this scan's class day: more than
+ * 45 days before the upload, or after it (a misread Date box, read before uploads
+ * checked this).
+ */
 async function dateUndatedPages(centreId: string) {
-  const rows = await db.select({ id: timesheetRow.id, uploadId: timesheetRow.uploadId, page: timesheetRow.page, classDate: timesheetRow.classDate }).from(timesheetRow).where(eq(timesheetRow.centreId, centreId));
+  const rows = await db
+    .select({ id: timesheetRow.id, uploadId: timesheetRow.uploadId, page: timesheetRow.page, classDate: timesheetRow.classDate, uploadedAt: timesheetUpload.createdAt })
+    .from(timesheetRow)
+    .innerJoin(timesheetUpload, eq(timesheetUpload.id, timesheetRow.uploadId))
+    .where(eq(timesheetRow.centreId, centreId));
+  const plausible = (d: string | null, uploadedAt: Date): string | null => {
+    if (!d) return null;
+    const daysBefore = (Date.parse(new Date(uploadedAt).toISOString().slice(0, 10)) - Date.parse(d)) / 86_400_000;
+    return daysBefore >= -1 && daysBefore <= 45 ? d : null;
+  };
   const byUpload = new Map<string, Map<number, string | null>>();
   for (const r of rows) {
     const pages = byUpload.get(r.uploadId) ?? new Map<number, string | null>();
-    if (!pages.has(r.page) || (r.classDate && !pages.get(r.page))) pages.set(r.page, r.classDate);
+    const d = plausible(r.classDate, r.uploadedAt);
+    if (!pages.has(r.page) || (d && !pages.get(r.page))) pages.set(r.page, d);
     byUpload.set(r.uploadId, pages);
   }
   for (const [uploadId, pages] of byUpload) {
