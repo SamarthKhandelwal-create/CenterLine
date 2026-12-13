@@ -716,13 +716,13 @@ async function scoreButton(page: Page, text: string) {
 async function timeButton(page: Page, text: string) {
   const found = await page.evaluate((text) => {
     // A mark left on an earlier card's pad must not be mistaken for this one.
+    // No named helper functions in here: tsx wraps them in __name(), which does not
+    // exist in the page, and page.evaluate then throws.
     for (const old of document.querySelectorAll(`[data-ksis-bot="time:${text}"]`)) old.removeAttribute('data-ksis-bot');
-    const visible = (e: Element) => !!(e as HTMLElement).offsetParent;
-    const label = (e: Element) => e.textContent?.trim() ?? '';
     const groups = [
       ...new Set(
         [...document.querySelectorAll('button')]
-          .filter((b) => label(b) === 'CLR' && visible(b))
+          .filter((b) => b.textContent?.trim() === 'CLR' && !!(b as HTMLElement).offsetParent)
           .map((clr) => {
             let box: Element | null = clr.parentElement;
             while (box && box.querySelectorAll('button').length < 12) box = box.parentElement;
@@ -733,13 +733,15 @@ async function timeButton(page: Page, text: string) {
     ]
       // The time pad is the group with every digit and an OK (the score pad has neither OK nor 1–9).
       .filter((g) => {
-        const texts = new Set([...g.querySelectorAll('button')].filter(visible).map(label));
+        const texts = new Set(
+          [...g.querySelectorAll('button')].filter((x) => !!(x as HTMLElement).offsetParent).map((x) => x.textContent?.trim() ?? ''),
+        );
         return texts.has('OK') && ['1', '2', '3', '4', '5', '6', '7', '8', '9', '0'].every((d) => texts.has(d));
       });
     // Nested matches (a pad and a box around it) are one pad: keep the innermost.
     const pads = groups.filter((g) => !groups.some((o) => o !== g && g.contains(o)));
     if (pads.length !== 1) return { id: null, seen: pads.length };
-    const b = [...pads[0]!.querySelectorAll('button')].find((x) => label(x) === text && visible(x));
+    const b = [...pads[0]!.querySelectorAll('button')].find((x) => x.textContent?.trim() === text && !!(x as HTMLElement).offsetParent);
     if (!b) return { id: null, seen: 1 };
     b.setAttribute('data-ksis-bot', `time:${text}`);
     return { id: `time:${text}`, seen: 1 };
