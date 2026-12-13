@@ -30,6 +30,24 @@ export function usesHelper(): boolean {
 const HEARTBEAT_MS = 90_000;
 const MAX_LOG = 200;
 
+/**
+ * A session that failed within a minute of starting crashed (a broken install, the
+ * helper's browser missing) rather than meeting a problem in KSIS. Starting another one
+ * by itself would only crash again: sessions are not started automatically for a while
+ * after one, and a crash is not handed on to the other centre.
+ */
+const CRASH_MS = 60_000;
+const CRASH_COOLDOWN_MS = 10 * 60_000;
+
+export function isCrash(job: Pick<KsisJob, 'status' | 'createdAt' | 'endedAt'>): boolean {
+  return job.status === 'failed' && !!job.endedAt && job.endedAt.getTime() - job.createdAt.getTime() < CRASH_MS;
+}
+
+/** The centre's last session crashed only a few minutes ago. */
+export function recentlyCrashed(job: Pick<KsisJob, 'status' | 'createdAt' | 'endedAt'> | null): boolean {
+  return !!job && isCrash(job) && Date.now() - job.endedAt!.getTime() < CRASH_COOLDOWN_MS;
+}
+
 export function isLive(job: Pick<KsisJob, 'status' | 'heartbeatAt'>): boolean {
   return LIVE.includes(job.status) && Date.now() - job.heartbeatAt.getTime() < HEARTBEAT_MS;
 }

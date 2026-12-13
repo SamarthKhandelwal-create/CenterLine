@@ -249,7 +249,7 @@ function digitToScore(d: number): KsisScore {
  * is null — the student did not record a time, which is common and not an error.
  */
 export function parseMinutes(raw: string | null | undefined): number | null {
-  const s = (raw ?? '').trim().toLowerCase().replace(/(mins?|m)$/, '');
+  const s = (raw ?? '').trim().toLowerCase().replace(/(mins?|m)$/, '').trim();
   if (!s || /^[-—–_]+$/.test(s)) return null;
   const hm = /^(\d{1,2}):(\d{2})$/.exec(s);
   if (hm) return Number(hm[1]) * 60 + Number(hm[2]);

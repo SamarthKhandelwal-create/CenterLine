@@ -31,7 +31,20 @@ export function assistModel(): string {
   return process.env.TIMESHEET_ASSIST_MODEL || 'claude-sonnet-5-5';
 }
 
+const INSTRUCTOR_SYSTEM =
+  'You turn a Kumon instructor\'s note about one handwritten time-sheet row into field corrections. Use only what the note says; leave every other field as "". A student name must be copied exactly from the KSIS student list, or left "". The sheet date is in the year of the row.';
+
+/**
+ * For the text an assistant wrote in the sheet's own Comments column. Most of it is
+ * about the student, not about entering grades ("great focus", "needs help with
+ * fractions"), so the default answer is "unclear": act only on a plain statement.
+ */
+const SHEET_SYSTEM =
+  'You read what a Kumon assistant wrote in the Comments column of one handwritten time-sheet row, and decide whether it says how the row should be entered into KSIS. Most comments are about the student\'s work or behaviour ("good job", "slow today", "needs help with carrying") and say nothing about entry: answer "unclear" for those, and whenever you are not sure. Act only when the comment plainly says who the student is, which day\'s or which packet it was (for example "did the 12/1 packet"), corrected level, sheet or marks, that it was a practice or extra packet that should not be entered ("ignore"), or that the student is not in KSIS. Use only what the comment says; leave every other field as "". A student name must be copied exactly from the KSIS student list, or left "". The sheet date is in the year of the row.';
+
 export async function interpretNote(args: {
+  /** "instructor": a note typed on the row. "sheet": the sheet's own Comments column. */
+  source?: 'instructor' | 'sheet';
   note: string;
   row: { writtenName: string; subject: string; levelSheet: string; marks: string; sheetDate: string; issues: string[] };
   roster: RosterStudent[];
@@ -49,12 +62,11 @@ export async function interpretNote(args: {
     max_tokens: 2000,
     output_config: { effort: 'low', format: betaZodOutputFormat(Decision) },
     ...fallback,
-    system:
-      'You turn a Kumon instructor\'s note about one handwritten time-sheet row into field corrections. Use only what the note says; leave every other field as "". A student name must be copied exactly from the KSIS student list, or left "". The sheet date is in the year of the row.',
+    system: args.source === 'sheet' ? SHEET_SYSTEM : INSTRUCTOR_SYSTEM,
     messages: [
       {
         role: 'user',
-        content: `KSIS students:\n${students}\n\nThe row as read from the sheet (date ${args.row.sheetDate}):\nname "${args.row.writtenName}", subject "${args.row.subject}", level-sheet "${args.row.levelSheet}", marks "${args.row.marks}"\nWhy it was held: ${args.row.issues.join('; ') || '—'}\n\nInstructor's note:\n${args.note}`,
+        content: `KSIS students:\n${students}\n\nThe row as read from the sheet (date ${args.row.sheetDate}):\nname "${args.row.writtenName}", subject "${args.row.subject}", level-sheet "${args.row.levelSheet}", marks "${args.row.marks}"\nWhy it was held: ${args.row.issues.join('; ') || '—'}\n\n${args.source === 'sheet' ? "Assistant's comment on the sheet" : "Instructor's note"}:\n${args.note}`,
       },
     ],
   });

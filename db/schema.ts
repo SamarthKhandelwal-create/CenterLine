@@ -451,6 +451,11 @@ export const timesheetRow = pgTable(
     suggestedDate: text('suggested_date'),
     /** The last plan the bot made for this row, written or not. */
     ksisPlan: jsonb('ksis_plan'),
+    /**
+     * What became of the row's Time and Comments in KSIS (lib/timesheets/extras.ts
+     * ExtrasRecord). Null on an entered row means not done yet: the next session adds them.
+     */
+    ksisExtras: jsonb('ksis_extras'),
     enteredAt: timestamp('entered_at', { withTimezone: true }),
     updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
   },
@@ -560,6 +565,8 @@ export const ksisChange = pgTable(
     cardRow: integer('card_row').notNull(),
     /** [{ col, before, after }] — score columns 1–10 only. */
     cells: jsonb('cells').notNull(),
+    /** The Time and Comments the bot typed on the same day row ({ time?, comment? }), which Undo also clears. */
+    extras: jsonb('extras'),
     /** The score card's full contents before the change. */
     backup: jsonb('backup').notNull(),
     /** applied | undo_requested | undone | undo_failed */

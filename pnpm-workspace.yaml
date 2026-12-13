@@ -1,0 +1,9 @@
+# One package (this folder). The file exists for the setting below: pnpm 11 and later
+# run no dependency build scripts unless they are allowed here (pnpm 10 reads the same
+# list from package.json "pnpm.onlyBuiltDependencies"). Older pnpm needs `packages`.
+packages:
+  - '.'
+allowBuilds:
+  esbuild: true
+  sharp: true
+  unrs-resolver: true

@@ -85,6 +85,13 @@
       "when": 1796589013964,
       "tag": "0011_lazy_beast",
       "breakpoints": true
+    },
+    {
+      "idx": 12,
+      "version": "7",
+      "when": 1797187111878,
+      "tag": "0012_cute_goblin_queen",
+      "breakpoints": true
     }
   ]
 }
