@@ -219,7 +219,7 @@ export default async function TimesheetsHelpPage() {
             <a href="https://github.com/SamarthKhandelwal-create/CenterLine" className="underline underline-offset-4">
               the CenterLine repository
             </a>{' '}
-            and choose Code → Download ZIP) — and unzip it somewhere permanent, such as Documents.
+            and choose Code → Download ZIP) — and unzip it somewhere permanent that OneDrive or iCloud does not sync, such as a CenterLine folder in your user folder (C:\Users\you\CenterLine). Syncing makes installing very slow.
           </li>
           <li>
             <strong>Windows:</strong> open the folder, then <code>scripts\helper</code>, and double-click{' '}

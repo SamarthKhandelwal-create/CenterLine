@@ -30,12 +30,16 @@ function Invoke-Pnpm {
 }
 
 Write-Host 'Installing the helper (a few minutes the first time)...'
-Invoke-Pnpm install --frozen-lockfile
+# confirm-modules-purge=false: an update over packages from another pnpm version would
+# otherwise stop and wait for a "Proceed? (Y/n)" answer.
+Invoke-Pnpm install --frozen-lockfile --config.confirm-modules-purge=false
 
 # The browser the helper drives. Capped at 10 minutes so a stuck download cannot hang
 # the installer for good.
 Write-Host 'Downloading the browser the helper uses...'
 $pw = Start-Process -FilePath (Get-Command node).Source -ArgumentList "`"$root\node_modules\playwright\cli.js`"", 'install', 'chromium' -WorkingDirectory $root -NoNewWindow -PassThru
+# Windows PowerShell 5.1 only reports ExitCode if the handle was opened before the exit.
+$null = $pw.Handle
 if (-not $pw.WaitForExit(600000)) {
   $pw.Kill()
   Fail 'Downloading the browser took more than 10 minutes and was stopped. Check the internet connection and run this again.'

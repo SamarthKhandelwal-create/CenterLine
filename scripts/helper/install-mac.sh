@@ -14,7 +14,7 @@ if [ -z "$NODE" ]; then echo "Install Node.js LTS from https://nodejs.org, then 
 # pnpm, the version this project's lockfile was made with, run through npx (which
 # comes with Node): newer Node versions no longer include corepack.
 PNPM_VERSION=9.12.3
-npx --yes "pnpm@$PNPM_VERSION" install --frozen-lockfile
+npx --yes "pnpm@$PNPM_VERSION" install --frozen-lockfile --config.confirm-modules-purge=false
 
 # The browser the helper drives, capped at 10 minutes so a stuck download cannot hang
 # the installer for good.

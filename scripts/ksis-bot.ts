@@ -46,6 +46,7 @@ import '../db/load-env';
 import { chromium, type BrowserContext, type Page } from 'playwright';
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { execFileSync } from 'node:child_process';
 import { planEntry, normaliseScore, type CardRow, type EntryPlan } from '../lib/timesheets/plan';
 import { hasExtras, planExtras, type ExtrasPlan } from '../lib/timesheets/extras';
 import type { ExtrasResult, QueueItem, UndoItem } from '../lib/timesheets/service';
@@ -76,6 +77,12 @@ const OLD_SIGN_IN_FILE = join(PROFILE, 'ksis-sign-in.json');
 
 /** KSIS keeps its sign-in tokens in the page's session storage (ksisApp.atid / .rtid), which also dies with the window. */
 let lastSession: Record<string, string> = {};
+/**
+ * Set when KSIS shows that the sign-in is no longer good: an API call answered 401, or
+ * KSIS's own page signs out (LGO). A saved sign-in can expire while KSIS still draws
+ * its signed-in menu, so the menu alone does not prove the bot is signed in.
+ */
+let ksisSignInRejected = false;
 
 function otherCentresSignIns(): string[] {
   const root = join(process.cwd(), '.ksis-profile');
@@ -174,6 +181,8 @@ async function openKsis(): Promise<{ browser: BrowserContext; page: Page }> {
         // Put the tokens back before KSIS's own code runs, on KSIS pages only.
         await ctx.addInitScript((items: Record<string, string>) => {
           if (!location.hostname.endsWith('kumon.com')) return;
+          // Set once the saved sign-in proved expired: never put it back after that.
+          if (sessionStorage.getItem('centerline.noRestore')) return;
           for (const [k, v] of Object.entries(items)) if (sessionStorage.getItem(k) == null) sessionStorage.setItem(k, v);
         }, saved.session);
       }
@@ -186,6 +195,13 @@ async function openKsis(): Promise<{ browser: BrowserContext; page: Page }> {
     const url = req.url().split('?')[0] ?? '';
     const isRead = req.method() === 'GET' || /\/api\/[^/]+\/GT[A-Z0-9]*$/i.test(url);
     if (!firewall.armed || isRead) return route.continue();
+    // Signing in (LGI) and out (LGO) touch no student data. A saved sign-in can expire
+    // while the page still looks signed in; blocking these then refused the person's
+    // own sign-in in the KSIS window.
+    if (/\/api\/authentication\/(LGI|LGO)$/i.test(url)) {
+      if (/LGO$/i.test(url)) ksisSignInRejected = true;
+      return route.continue();
+    }
     // Changing centre (Tools → Change Center Database) is one call that only picks which
     // centre the session works on; it is let through once, and only while switching.
     if (/\/api\/authentication\/LGIC$/i.test(url) && firewall.allowCentreSwitch > 0) {
@@ -202,6 +218,9 @@ async function openKsis(): Promise<{ browser: BrowserContext; page: Page }> {
     return route.continue();
   });
   const page = ctx.pages()[0] ?? (await ctx.newPage());
+  page.on('response', (res) => {
+    if (res.status() === 401 && res.url().startsWith(`${KSIS}/api/`)) ksisSignInRejected = true;
+  });
   page.on('close', () => (windowClosed = true));
   ctx.on('close', () => (windowClosed = true));
   setDialogPolicy(page, 'refuse');
@@ -307,16 +326,105 @@ async function switchCentre(page: Page): Promise<string> {
   throw new Halt(`Switching KSIS to ${CENTRE_NAME} did not take effect`);
 }
 
-async function waitForLogin(page: Page) {
-  // Already signed in from a previous session? Then there is nothing to wait for.
-  for (let i = 0; i < 10; i++) {
-    if (await page.getByText('Enter ReportB', { exact: true }).isVisible().catch(() => false)) {
-      firewall.armed = true;
-      await rememberSignIn(page.context(), page);
-      await report({ log: 'Already signed in to KSIS from last time.' });
-      return;
+/** KSIS's menu is up and no sign-in form is showing. */
+async function looksSignedIn(page: Page): Promise<boolean> {
+  const menu = await page.getByText('Enter ReportB', { exact: true }).isVisible().catch(() => false);
+  if (!menu) return false;
+  const loginForm = await page.locator('input[type="password"]:visible').count().catch(() => 0);
+  return loginForm === 0;
+}
+
+/**
+ * The KSIS sign-in the instructor chose to keep on this computer (Windows Credential
+ * Manager, or the Mac keychain), under "CenterLine KSIS". Saved with
+ * scripts/helper/ksis-login.ps1 (Windows) or `security add-generic-password` (Mac).
+ * Never logged and never sent anywhere but the KSIS sign-in form.
+ */
+function savedKsisLogin(): { user: string; password: string } | null {
+  try {
+    if (process.platform === 'win32') {
+      const script = join(process.cwd(), 'scripts', 'helper', 'ksis-login.ps1');
+      if (!existsSync(script)) return null;
+      const out = execFileSync('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script, 'read'], {
+        encoding: 'utf8',
+        windowsHide: true,
+        timeout: 30_000,
+      }).trim();
+      const j = JSON.parse(out) as { user?: string; password?: string } | null;
+      return j?.user && j.password ? { user: j.user, password: j.password } : null;
+    }
+    if (process.platform === 'darwin') {
+      const attrs = execFileSync('security', ['find-generic-password', '-s', 'CenterLine KSIS'], { encoding: 'utf8' });
+      const user = /"acct"<blob>="([^"]*)"/.exec(attrs)?.[1];
+      const password = execFileSync('security', ['find-generic-password', '-s', 'CenterLine KSIS', '-w'], { encoding: 'utf8' }).trim();
+      return user && password ? { user, password } : null;
+    }
+  } catch {
+    // Nothing saved, or it could not be read: the person signs in instead.
+  }
+  return null;
+}
+
+let autoSignInTried = false;
+/** Fill KSIS's sign-in form from the saved sign-in, once per session (a wrong password must not lock the account). */
+async function autoSignIn(page: Page): Promise<boolean> {
+  if (autoSignInTried) return false;
+  autoSignInTried = true;
+  const login = savedKsisLogin();
+  if (!login) return false;
+  const pw = page.locator('input[type="password"]:visible').first();
+  const formShown = await pw.waitFor({ timeout: 20_000 }).then(() => true, () => false);
+  if (!formShown) return false;
+  const user = page
+    .locator('input:visible:not([type="password"]):not([type="hidden"]):not([type="checkbox"]):not([type="radio"]):not([type="submit"]):not([type="button"])')
+    .first();
+  await user.fill(login.user);
+  await pw.fill(login.password);
+  await pw.press('Enter');
+  for (let i = 0; i < 60; i++) {
+    if (await looksSignedIn(page)) return true;
+    await page.waitForTimeout(500).catch(() => {});
+  }
+  return false;
+}
+
+/** The saved sign-in is dead: drop KSIS's copy of it so KSIS shows its sign-in form. */
+async function forgetExpiredSignIn(page: Page) {
+  await page
+    .evaluate(() => {
+      sessionStorage.clear();
+      sessionStorage.setItem('centerline.noRestore', '1');
+    })
+    .catch(() => {});
+  await page.goto(`${KSIS}/#!/home`).catch(() => {});
+  await page.reload().catch(() => {});
+}
+
+async function waitForLogin(page: Page, { fresh = false } = {}) {
+  // Already signed in from a previous session? Then there is nothing to wait for — but
+  // only if KSIS accepts that sign-in: watch its first calls for a few seconds.
+  for (let i = 0; i < 10 && !fresh; i++) {
+    if (await looksSignedIn(page)) {
+      for (let w = 0; w < 8 && !ksisSignInRejected; w++) await page.waitForTimeout(500).catch(() => {});
+      if (!ksisSignInRejected && (await looksSignedIn(page))) {
+        firewall.armed = true;
+        await rememberSignIn(page.context(), page);
+        await report({ log: 'Already signed in to KSIS from last time.' });
+        return;
+      }
+      await report({ log: 'The saved KSIS sign-in has expired.' });
+      await forgetExpiredSignIn(page);
+      break;
     }
     await page.waitForTimeout(800).catch(() => {});
+  }
+  ksisSignInRejected = false;
+  if (fresh) await forgetExpiredSignIn(page);
+  if (await autoSignIn(page)) {
+    firewall.armed = true;
+    await rememberSignIn(page.context(), page);
+    await report({ log: 'Signed in to KSIS with the sign-in saved on this computer.' });
+    return;
   }
   await report({
     status: 'waiting_login',
@@ -326,8 +434,7 @@ async function waitForLogin(page: Page) {
   const started = Date.now();
   while (Date.now() - started < LOGIN_TIMEOUT_MS) {
     if (windowClosed) throw new Stopped('The KSIS window was closed before signing in.');
-    const ok = await page.getByText('Enter ReportB', { exact: true }).isVisible().catch(() => false);
-    if (ok) {
+    if (await looksSignedIn(page)) {
       firewall.armed = true;
       await rememberSignIn(page.context(), page);
       return;
@@ -583,6 +690,7 @@ const BUTTON_TEXT: Record<string, string> = { '***': '100%', '100': '100%', '90'
 /** The score pad's button, never the time pad's (both have a "0"). */
 async function scoreButton(page: Page, text: string) {
   const id = await page.evaluate((text) => {
+    for (const old of document.querySelectorAll(`[data-ksis-bot="score:${text}"]`)) old.removeAttribute('data-ksis-bot');
     const label = [...document.querySelectorAll('*')].find((e) => e.childElementCount === 0 && e.textContent?.trim() === 'Worksheet Score');
     let box: Element | null | undefined = label;
     for (let i = 0; i < 6 && box; i++) {
@@ -606,23 +714,38 @@ async function scoreButton(page: Page, text: string) {
  * the score pad does not. Separate from the score pad, which also has a "0".
  */
 async function timeButton(page: Page, text: string) {
-  const id = await page.evaluate((text) => {
-    const groups = [...document.querySelectorAll('button')]
-      .filter((b) => b.textContent?.trim() === 'CLR' && (b as HTMLElement).offsetParent)
-      .map((clr) => {
-        let box: Element | null = clr.parentElement;
-        while (box && box.querySelectorAll('button').length < 12) box = box.parentElement;
-        return box;
-      })
-      .filter((b): b is Element => !!b);
-    if (groups.length !== 1) return null;
-    const b = [...groups[0]!.querySelectorAll('button')].find((x) => x.textContent?.trim() === text);
-    if (!b) return null;
+  const found = await page.evaluate((text) => {
+    // A mark left on an earlier card's pad must not be mistaken for this one.
+    for (const old of document.querySelectorAll(`[data-ksis-bot="time:${text}"]`)) old.removeAttribute('data-ksis-bot');
+    const visible = (e: Element) => !!(e as HTMLElement).offsetParent;
+    const label = (e: Element) => e.textContent?.trim() ?? '';
+    const groups = [
+      ...new Set(
+        [...document.querySelectorAll('button')]
+          .filter((b) => label(b) === 'CLR' && visible(b))
+          .map((clr) => {
+            let box: Element | null = clr.parentElement;
+            while (box && box.querySelectorAll('button').length < 12) box = box.parentElement;
+            return box;
+          })
+          .filter((b): b is Element => !!b),
+      ),
+    ]
+      // The time pad is the group with every digit and an OK (the score pad has neither OK nor 1–9).
+      .filter((g) => {
+        const texts = new Set([...g.querySelectorAll('button')].filter(visible).map(label));
+        return texts.has('OK') && ['1', '2', '3', '4', '5', '6', '7', '8', '9', '0'].every((d) => texts.has(d));
+      });
+    // Nested matches (a pad and a box around it) are one pad: keep the innermost.
+    const pads = groups.filter((g) => !groups.some((o) => o !== g && g.contains(o)));
+    if (pads.length !== 1) return { id: null, seen: pads.length };
+    const b = [...pads[0]!.querySelectorAll('button')].find((x) => label(x) === text && visible(x));
+    if (!b) return { id: null, seen: 1 };
     b.setAttribute('data-ksis-bot', `time:${text}`);
-    return `time:${text}`;
+    return { id: `time:${text}`, seen: 1 };
   }, text);
-  if (!id) throw new Halt(`Could not find the "${text}" button on the time pad`);
-  return page.locator(`[data-ksis-bot="${id}"]`);
+  if (!found.id) throw new Halt(`Could not find the "${text}" button on the time pad (time pads showing: ${found.seen})`);
+  return page.locator(`[data-ksis-bot="${found.id}"]`);
 }
 
 /**
@@ -1199,8 +1322,20 @@ async function session() {
       message: mode === 'enter' ? 'Entering grades into KSIS.' : 'Checking against KSIS. Nothing in KSIS will be changed.',
       log: `Signed in. Mode: ${mode === 'enter' ? 'enter grades' : 'check only — nothing in KSIS is changed'}.`,
     });
-    await checkKsisCentre(page);
-    await refreshRoster(page);
+    try {
+      await checkKsisCentre(page);
+      await refreshRoster(page);
+    } catch (e) {
+      // KSIS ended the sign-in partway (it can expire on KSIS's side at any time):
+      // nothing has been changed yet, so ask for a sign-in and start these steps again.
+      if (e instanceof Stopped || !ksisSignInRejected) throw e;
+      await report({ log: 'KSIS ended the sign-in. Waiting for a new one…' });
+      firewall.armed = false;
+      await page.goto(`${KSIS}/#!/home`).catch(() => {});
+      await waitForLogin(page, { fresh: true });
+      await checkKsisCentre(page);
+      await refreshRoster(page);
+    }
     if (ONLY_STUDENT) await report({ log: `Only working on "${process.env.KSIS_ONLY_STUDENT}" this session (KSIS_ONLY_STUDENT).` });
 
     let lastWork = Date.now();
@@ -1257,7 +1392,13 @@ async function session() {
         log: [`STOPPED FOR SAFETY: ${msg}`, summary],
       }).catch(() => {});
     }
-    if (firewall.blocked.length) await report({ log: `Blocked ${firewall.blocked.length} KSIS write attempt(s).` }).catch(() => {});
+    if (firewall.blocked.length) {
+      // Which requests, not just how many: a blocked KSIS call is the usual cause of a
+      // KSIS "error occurred" pop-up (switching centre, say).
+      await report({
+        log: `Blocked ${firewall.blocked.length} KSIS write attempt(s): ${[...new Set(firewall.blocked)].join(', ')}`,
+      }).catch(() => {});
+    }
   } finally {
     await rememberSignIn(browser, page);
     await browser.close().catch(() => {});

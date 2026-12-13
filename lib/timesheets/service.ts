@@ -462,7 +462,12 @@ export async function processUpload(uploadId: string, opts: { centres?: CentreOp
 
   // Which centre each page is for, then each of those centres' KSIS students.
   const places = results.map((res) => (res.ok ? placePage([res.page.centreName, res.second?.centreName], uploadCentre, centres) : null));
-  const used = [...new Set([upload.centreId, ...places.flatMap((p) => (p ? [p.centre.id] : []))])];
+  // A page with no clear centre name is told apart by its students, so every centre's
+  // KSIS students are needed then.
+  const anyUnsure = places.some((p) => p?.unsure);
+  const used = [
+    ...new Set([upload.centreId, ...places.flatMap((p) => (p ? [p.centre.id] : [])), ...(anyUnsure ? centres.map((c) => c.id) : [])]),
+  ];
   const lookups = new Map(
     await Promise.all(
       used.map(async (id) => {
@@ -471,6 +476,34 @@ export async function processUpload(uploadId: string, opts: { centres?: CentreOp
       }),
     ),
   );
+  // No centre name (or an unclear one): the centre whose KSIS students the page's names
+  // match. It must be clear — at least two students found, and more than twice as many
+  // as at any other centre — or the page stays with the centre it was uploaded from and
+  // waits for a person, as before.
+  const placedByStudents = new Map<number, string>();
+  places.forEach((p, i) => {
+    const res = results[i];
+    if (!p?.unsure || !res?.ok) return;
+    const rows = res.page.rows.filter((raw) => raw.name.trim());
+    const tally = centres
+      .map((centre) => {
+        const { roster, aliases, nonStudents } = lookups.get(centre.id)!;
+        const found = rows.filter((raw) => {
+          const base = { raw, secondRead: null, levelSheet: null, marks: null, subject: null, allPerfect: raw.marksIsSingleLine };
+          return !!classifyRow(fieldsOf(base), roster, null, aliases, secondFieldsOf(base), nonStudents).studentGuid;
+        }).length;
+        return { centre, found };
+      })
+      .sort((a, b) => b.found - a.found);
+    const [best, next] = tally;
+    if (!best || best.found < 2 || best.found <= 2 * (next?.found ?? 0)) return;
+    places[i] = { centre: best.centre, unsure: false, written: p.written };
+    placedByStudents.set(
+      i,
+      `No clear centre name on page ${i + 1}; it was placed at ${best.centre.name} because ${best.found} of its ${rows.length} names are ${best.centre.name}'s KSIS students` +
+        (next ? ` (${next.found} at ${next.centre.name}).` : '.'),
+    );
+  });
   const failed: string[] = [];
   let inputTokens = 0;
   let outputTokens = 0;
@@ -518,6 +551,8 @@ export async function processUpload(uploadId: string, opts: { centres?: CentreOp
         c.issues = [unsure, ...c.issues];
         if (c.status === 'ready') c.status = 'needs_review';
       }
+      const placed = placedByStudents.get(i);
+      if (placed) c.warnings = [placed, ...c.warnings];
       toInsert.push({
         // Replaced below for pages that belong to another centre.
         uploadId,
