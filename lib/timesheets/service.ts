@@ -1475,6 +1475,8 @@ export async function retryKsisHeld(centreId: string, actor: string): Promise<nu
     // Discontinued students stay where they are; a card held as locked before that rule
     // existed is moved to Not in KSIS now.
     if (issues.some((i) => i.startsWith('Discontinued'))) continue;
+    // Taken back out of KSIS on purpose: only a person puts it back.
+    if (issues.some((i) => i.startsWith('Taken back out of KSIS'))) continue;
     if (row.status === 'needs_review' && issues.some((i) => i.includes('greyed out for this card'))) {
       const [u] = await db
         .update(timesheetRow)
@@ -1488,19 +1490,25 @@ export async function retryKsisHeld(centreId: string, actor: string): Promise<nu
       continue;
     }
     const plan = row.ksisPlan as { kind?: string } | null;
-    if (plan?.kind !== 'review') continue;
+    if (plan?.kind !== 'review') {
+      // Held when the scan was read, before KSIS saw it: checked again under the current
+      // rules (which may now let KSIS settle it), unless a person has worked on it.
+      if (row.status !== 'needs_review' || row.chosenGuid) continue;
+      const touched = await db
+        .select({ id: timesheetRowVersion.id })
+        .from(timesheetRowVersion)
+        .where(and(eq(timesheetRowVersion.rowId, row.id), inArray(timesheetRowVersion.action, ['edit', 'ignore', 'restore', 'revert'])))
+        .limit(1);
+      if (touched.length) continue;
+      const u = await reclassify(row, {}, 'retry', 'Checked again under the current rules', actor);
+      if (u.status === 'ready') n++;
+      continue;
+    }
     if (!row.studentGuid && row.confirm !== 'plan') continue;
     if (row.status === 'ignored' && !(row.warnings as string[]).some((w) => w.startsWith('Practice packet'))) continue;
-    const [u] = await db
-      .update(timesheetRow)
-      .set({ status: 'ready', issues: [], ksisPlan: null, updatedAt: new Date() })
-      .where(and(eq(timesheetRow.id, row.id), eq(timesheetRow.status, row.status)))
-      .returning();
-    if (u) {
-      await syncUnmatched(u);
-      await addVersion(db, u, 'retry', 'Sent to KSIS again under the current rules', actor);
-      n++;
-    }
+    // Judged again from scratch, so a rule change (a wider KSIS check) applies to it too.
+    const u = await reclassify(row, {}, 'retry', 'Sent to KSIS again under the current rules', actor);
+    if (u.status === 'ready') n++;
   }
   return n;
 }
