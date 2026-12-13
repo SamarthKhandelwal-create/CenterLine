@@ -138,6 +138,8 @@ async function api<T>(path: string, body?: unknown): Promise<T> {
         method: body === undefined ? 'GET' : 'POST',
         headers: { authorization: `Bearer ${SECRET}`, 'content-type': 'application/json' },
         body: body === undefined ? undefined : JSON.stringify(body),
+        // A request that hangs (a dropped connection) counts as a failed attempt.
+        signal: AbortSignal.timeout(60_000),
       });
       if (res.status < 500 || attempt >= 5) break;
     } catch (err) {

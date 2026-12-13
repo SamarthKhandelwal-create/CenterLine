@@ -109,7 +109,7 @@ async function issueResetFor(
     });
   });
 
-  const base = (env.APP_URL ?? args.origin).replace(/\/$/, '');
+  const base = (env.APP_URL || args.origin).replace(/\/$/, '');
   const resetUrl = `${base}/reset-password?token=${encodeURIComponent(token)}`;
 
   const result = await getEmailProvider().send(

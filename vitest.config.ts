@@ -17,5 +17,8 @@ export default defineConfig({
     testTimeout: 30_000,
     hookTimeout: 60_000,
     fileParallelism: false,
+    // .env.local on the centre computer carries the live site address for the KSIS
+    // helper; tests build links from the origin they pass in, never from that.
+    env: { APP_URL: '' },
   },
 });

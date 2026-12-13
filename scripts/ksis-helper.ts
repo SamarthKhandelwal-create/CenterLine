@@ -19,7 +19,7 @@
  */
 import '../db/load-env';
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, openSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, openSync, writeFileSync, readFileSync, rmSync, statSync, utimesSync } from 'node:fs';
 import { hostname } from 'node:os';
 import { join } from 'node:path';
 
@@ -39,8 +39,17 @@ function log(line: string) {
   console.log(`${new Date().toISOString()}  ${line}`);
 }
 
+/** A running helper touches its lock this often; a lock older than LOCK_STALE_MS is left over. */
+const LOCK_TOUCH_MS = 30_000;
+const LOCK_STALE_MS = 2 * 60_000;
+/** A CenterLine request that has not answered by then is dropped and tried again. */
+const REQUEST_TIMEOUT_MS = 30_000;
+
 function alreadyRunning(): boolean {
   if (!existsSync(lock)) return false;
+  // A lock nobody has touched for a while is left over from a helper that was closed or
+  // crashed, even if Windows has since given its process number to another program.
+  if (Date.now() - statSync(lock).mtimeMs > LOCK_STALE_MS) return false;
   const pid = Number(readFileSync(lock, 'utf8'));
   try {
     process.kill(pid, 0);
@@ -55,6 +64,7 @@ async function claim(): Promise<{ id: string; centreId: string; centreName: stri
     method: 'POST',
     headers: { 'content-type': 'application/json', authorization: `Bearer ${SECRET}` },
     body: JSON.stringify({ helper: NAME }),
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
   });
   if (res.status === 401) throw new Error('CenterLine refused the KSIS_BOT_SECRET in .env.local — it must match the one on the site.');
   if (!res.ok) throw new Error(`CenterLine answered ${res.status}`);
@@ -69,7 +79,15 @@ function runBot(job: { id: string; centreId: string; centreName: string }): Prom
     stdio: ['ignore', out, out],
     env: { ...process.env, APP_URL: APP, KSIS_CENTRE_ID: job.centreId, KSIS_CENTRE_NAME: job.centreName, KSIS_JOB_ID: job.id },
   });
-  return new Promise((resolve) => child.on('exit', (code) => resolve(code ?? 0)));
+  return new Promise((resolve) => {
+    // A bot that cannot even start (node or tsx missing) is a failed session, not the
+    // end of the helper.
+    child.on('error', (err) => {
+      log(`Could not start the KSIS bot: ${err.message}`);
+      resolve(1);
+    });
+    child.on('exit', (code) => resolve(code ?? 0));
+  });
 }
 
 /** The last non-empty line a session wrote to its log, for the helper's own window. */
@@ -96,6 +114,13 @@ async function main() {
   process.on('exit', cleanup);
   process.on('SIGINT', () => process.exit(0));
   process.on('SIGTERM', () => process.exit(0));
+  setInterval(() => {
+    try {
+      utimesSync(lock, new Date(), new Date());
+    } catch {
+      writeFileSync(lock, String(process.pid));
+    }
+  }, LOCK_TOUCH_MS).unref();
   log(`KSIS helper "${NAME}" watching ${APP}`);
 
   let lastError = '';
