@@ -3,6 +3,7 @@ import { desc, eq, sql } from 'drizzle-orm';
 import { db } from '@/db';
 import { ksisStudent, timesheetRow, timesheetUnmatched, timesheetUpload } from '@/db/schema';
 import { requireInstructor } from '@/lib/auth/current-user';
+import { centresFor, shortCentreName } from '@/lib/auth/centre-access';
 import { formatLocalDate } from '@/lib/time/centre-time';
 import { Badge } from '@/components/ui/badge';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
@@ -19,7 +20,8 @@ export const dynamic = 'force-dynamic';
  * for them without a change there.
  */
 export default async function TimesheetsPage() {
-  const { centre } = await requireInstructor();
+  const { centre, user } = await requireInstructor();
+  const centres = await centresFor(user);
 
   const uploads = await db
     .select({
@@ -92,6 +94,13 @@ export default async function TimesheetsPage() {
         </CardHeader>
         <CardContent>
           <UploadForm />
+          {centres.length > 1 && (
+            <p className="mt-3 text-sm text-muted-foreground">
+              Sheets from {centres.map((c) => shortCentreName(c.name)).join(' and ')} can go in one scan: each page goes to
+              the centre written at its top. A page without a clear centre name stays at{' '}
+              {shortCentreName(centre.name)} and waits for you.
+            </p>
+          )}
         </CardContent>
       </Card>
 

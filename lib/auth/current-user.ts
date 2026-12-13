@@ -4,8 +4,9 @@ import { cookies } from 'next/headers';
 import { redirect } from 'next/navigation';
 import { eq } from 'drizzle-orm';
 import { db } from '@/db';
-import { centre as centreT, user as userT } from '@/db/schema';
+import { centre as centreT } from '@/db/schema';
 import { env } from '@/lib/env';
+import { resolveSession } from './centre-access';
 import { KIOSK_COOKIE, SESSION_COOKIE, readKioskToken, readSessionToken } from './session';
 import type { Centre, User, UserRole } from '@/db/schema';
 
@@ -15,22 +16,17 @@ export type Session = { user: User; centre: Centre };
  * Reads the signed cookie, then re-reads the user from the database. Middleware
  * trusts the cookie for routing; every mutation calls this, so a role change or a
  * deleted user takes effect on the next write regardless of cookie contents.
+ *
+ * `centre` is the centre the person is working in now: their own, or another they were
+ * given and switched to in the header (the cookie's `cid`). The switch is re-checked
+ * against the database here (lib/auth/centre-access.ts), so every page and action that
+ * reads `centre` from this is limited to centres the account really has.
  */
 export const getSession = cache(async (): Promise<Session | null> => {
   const jar = await cookies();
   const claims = await readSessionToken(jar.get(SESSION_COOKIE)?.value, env.SESSION_SECRET);
   if (!claims) return null;
-
-  const rows = await db
-    .select({ user: userT, centre: centreT })
-    .from(userT)
-    .innerJoin(centreT, eq(centreT.id, userT.centreId))
-    .where(eq(userT.id, claims.uid))
-    .limit(1);
-
-  const row = rows[0];
-  if (!row) return null;
-  return { user: row.user, centre: row.centre };
+  return resolveSession(claims.uid, claims.cid);
 });
 
 export async function requireSession(): Promise<Session> {

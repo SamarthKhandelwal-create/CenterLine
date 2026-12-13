@@ -18,6 +18,7 @@
     "check": "tsc --noEmit && eslint . && vitest run",
     "check:data": "tsx scripts/check-data.ts",
     "staff:add": "tsx scripts/add-shared-staff.ts",
+    "centres:link": "tsx scripts/link-centres.ts",
     "mason:reset": "tsx scripts/reset-mason.ts",
     "staff:no-password": "tsx scripts/clear-staff-passwords.ts",
     "poster": "tsx scripts/poster.tsx"

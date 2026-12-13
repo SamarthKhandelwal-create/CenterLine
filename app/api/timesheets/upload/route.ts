@@ -4,10 +4,11 @@ import { and, eq, sql } from 'drizzle-orm';
 import { db } from '@/db';
 import { timesheetUpload } from '@/db/schema';
 import { requireInstructor } from '@/lib/auth/current-user';
+import { centresFor } from '@/lib/auth/centre-access';
 import { localDateString } from '@/lib/time/centre-time';
 import { timesheetModel } from '@/lib/timesheets/extract';
 import { appendPdfFile, readPdf, savePdf, startPdf } from '@/lib/timesheets/pdf-store';
-import { assistFromComments, parseWrittenDate, processUpload } from '@/lib/timesheets/service';
+import { assistFromComments, parseWrittenDate, processUpload, type RoutedPages } from '@/lib/timesheets/service';
 import { autoEnter, requestOrigin } from '@/lib/ksis/auto';
 
 export const runtime = 'nodejs';
@@ -101,8 +102,12 @@ export async function POST(request: Request) {
     });
   }
 
+  // Someone who works in two centres may scan both centres' sheets together; each page
+  // goes to the centre named at its top. Only centres this account has are offered.
+  const centres = (await centresFor(user)).map((c) => ({ id: c.id, name: c.name }));
+  let routed: RoutedPages[] = [];
   try {
-    await processUpload(uploadId);
+    ({ routed } = await processUpload(uploadId, { centres }));
   } catch (err) {
     await db.update(timesheetUpload).set({ status: 'failed', error: (err as Error).message }).where(eq(timesheetUpload.id, uploadId));
     return NextResponse.json({ id: uploadId, error: (err as Error).message }, { status: 500 });
@@ -116,15 +121,24 @@ export async function POST(request: Request) {
       .where(eq(timesheetUpload.id, uploadId));
     const year = Number((done?.classDate ?? '2000').slice(0, 4));
     const dates = new Set(((done?.datesWritten as string[]) ?? []).map((d) => parseWrittenDate(d, year)).filter(Boolean));
-    if (dates.size === 1) await db.update(timesheetUpload).set({ classDate: [...dates][0]! }).where(eq(timesheetUpload.id, uploadId));
+    if (dates.size === 1) {
+      // The other centre's share of the scan has the same date.
+      for (const id of [uploadId, ...routed.map((r) => r.uploadId)]) {
+        await db.update(timesheetUpload).set({ classDate: [...dates][0]! }).where(eq(timesheetUpload.id, id));
+      }
+    }
   }
-  // Straight into KSIS: no check step, no button.
-  await autoEnter(centre, user.name);
+  // Straight into KSIS: no check step, no button. Each centre that received pages has its
+  // own KSIS session; only one runs at a time, and the next starts when it finishes.
+  const touched = [centre, ...routed.map((r) => ({ id: r.centreId, name: r.centreName }))];
+  for (const c of touched) await autoEnter(c, user.name);
   // Held rows whose sheet has a comment get one look at it, after the answer is sent:
   // it can never slow down or fail the upload. Rows it makes ready go into KSIS too.
   const origin = await requestOrigin();
   after(async () => {
-    if ((await assistFromComments(centre.id)) > 0) await autoEnter(centre, user.name, origin);
+    for (const c of touched) {
+      if ((await assistFromComments(c.id)) > 0) await autoEnter(c, user.name, origin);
+    }
   });
   return NextResponse.json({ id: uploadId });
 }

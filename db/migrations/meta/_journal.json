@@ -99,6 +99,13 @@
       "when": 1797188158872,
       "tag": "0013_swift_jubilee",
       "breakpoints": true
+    },
+    {
+      "idx": 14,
+      "version": "7",
+      "when": 1797189300205,
+      "tag": "0014_parallel_kronos",
+      "breakpoints": true
     }
   ]
 }
