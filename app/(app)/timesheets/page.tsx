@@ -1,5 +1,5 @@
 import Link from 'next/link';
-import { desc, eq, sql } from 'drizzle-orm';
+import { and, desc, eq, inArray, like, sql } from 'drizzle-orm';
 import { db } from '@/db';
 import { ksisStudent, timesheetRow, timesheetUnmatched, timesheetUpload } from '@/db/schema';
 import { requireInstructor } from '@/lib/auth/current-user';
@@ -45,6 +45,29 @@ export default async function TimesheetsPage() {
     .groupBy(timesheetRow.uploadId, timesheetRow.status);
   const byUpload = new Map<string, Record<string, number>>();
   for (const c of counts) byUpload.set(c.uploadId, { ...byUpload.get(c.uploadId), [c.status]: c.n });
+
+  // Pages of a scan headed with the other centre were filed there, as
+  // "From <this centre> (<id>): <file>". Without this the scan looks empty here.
+  const others = centres.filter((c) => c.id !== centre.id);
+  const moved = others.length
+    ? await db
+        .select({ id: timesheetUpload.id, centreId: timesheetUpload.centreId, fileName: timesheetUpload.fileName })
+        .from(timesheetUpload)
+        .where(and(inArray(timesheetUpload.centreId, others.map((c) => c.id)), like(timesheetUpload.fileName, `From ${centre.name} (%`)))
+    : [];
+  const movedCounts = moved.length
+    ? await db
+        .select({ uploadId: timesheetRow.uploadId, status: timesheetRow.status, n: sql<number>`count(*)::int` })
+        .from(timesheetRow)
+        .where(inArray(timesheetRow.uploadId, moved.map((m) => m.id)))
+        .groupBy(timesheetRow.uploadId, timesheetRow.status)
+    : [];
+  for (const c of movedCounts) byUpload.set(c.uploadId, { ...byUpload.get(c.uploadId), [c.status]: c.n });
+  const movedFrom = (uploadId: string) =>
+    moved
+      .filter((m) => m.fileName.startsWith(`From ${centre.name} (${uploadId.slice(0, 8)}): `))
+      .map((m) => ({ ...m, centre: others.find((c) => c.id === m.centreId)!, counts: byUpload.get(m.id) ?? {} }))
+      .filter((m) => Object.keys(m.counts).length > 0);
 
   const [roster] = await db
     .select({ n: sql<number>`count(*)::int`, syncedAt: sql<string | null>`max(${ksisStudent.syncedAt})` })
@@ -140,11 +163,17 @@ export default async function TimesheetsPage() {
                     </TableCell>
                     <TableCell className="space-x-1">
                       {u.status === 'reading' && <Badge variant="secondary">Reading…</Badge>}
-                      {c.entered ? <Badge variant="green">{c.entered} entered</Badge> : null}
-                      {c.ready ? <Badge variant="outline">{c.ready} ready</Badge> : null}
-                      {c.needs_review ? <Badge variant="amber">{c.needs_review} need you</Badge> : null}
-                      {c.unmatched ? <Badge variant="red">{c.unmatched} not in KSIS</Badge> : null}
-                      {c.ignored ? <Badge variant="secondary">{c.ignored} ignored</Badge> : null}
+                      <RowBadges c={c} />
+                      {movedFrom(u.id).map((m) => (
+                        <form key={m.id} method="post" action="/api/auth/switch-centre" className="mt-1 flex flex-wrap items-center gap-1 text-sm">
+                          <input type="hidden" name="from" value="/timesheets" />
+                          <span className="text-muted-foreground">Sent to {shortCentreName(m.centre.name)}:</span>
+                          <RowBadges c={m.counts} />
+                          <button type="submit" name="centreId" value={m.centre.id} className="font-medium underline underline-offset-4">
+                            Open {shortCentreName(m.centre.name)}
+                          </button>
+                        </form>
+                      ))}
                     </TableCell>
                   </TableRow>
                 );
@@ -157,5 +186,17 @@ export default async function TimesheetsPage() {
       <KsisPanel />
 
     </div>
+  );
+}
+
+function RowBadges({ c }: { c: Record<string, number> }) {
+  return (
+    <>
+      {c.entered ? <Badge variant="green">{c.entered} entered</Badge> : null}
+      {c.ready ? <Badge variant="outline">{c.ready} ready</Badge> : null}
+      {c.needs_review ? <Badge variant="amber">{c.needs_review} need you</Badge> : null}
+      {c.unmatched ? <Badge variant="red">{c.unmatched} not in KSIS</Badge> : null}
+      {c.ignored ? <Badge variant="secondary">{c.ignored} ignored</Badge> : null}
+    </>
   );
 }
