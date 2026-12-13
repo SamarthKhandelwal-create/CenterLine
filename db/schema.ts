@@ -607,6 +607,25 @@ export const ksisJob = pgTable(
   (t) => [index('ksis_job_centre_idx').on(t.centreId, t.createdAt.desc())],
 );
 
+/**
+ * The monthly pull of each centre's student list from its Google Drive spreadsheet
+ * (lib/import/sheet-sync.ts). One row per centre: where the list lives, when it is next
+ * due, and what the last run did, so a failure is visible and the next run knows when.
+ */
+export const rosterSync = pgTable('roster_sync', {
+  centreId: uuid('centre_id')
+    .primaryKey()
+    .references(() => centre.id, { onDelete: 'cascade' }),
+  /** The Google Drive file id of the spreadsheet. */
+  fileId: text('file_id').notNull(),
+  nextRunAt: timestamp('next_run_at', { withTimezone: true }).notNull(),
+  lastRunAt: timestamp('last_run_at', { withTimezone: true }),
+  /** ok | failed */
+  lastStatus: text('last_status'),
+  /** Counts and messages from the last run (SyncResult). */
+  lastResult: jsonb('last_result'),
+});
+
 export const centreRelations = relations(centre, ({ many }) => ({
   users: many(user),
   students: many(student),
@@ -650,4 +669,5 @@ export type TimesheetRow = typeof timesheetRow.$inferSelect;
 export type TimesheetUnmatched = typeof timesheetUnmatched.$inferSelect;
 export type KsisChange = typeof ksisChange.$inferSelect;
 export type KsisJob = typeof ksisJob.$inferSelect;
+export type RosterSync = typeof rosterSync.$inferSelect;
 export type TimesheetRowVersion = typeof timesheetRowVersion.$inferSelect;

@@ -1,7 +1,17 @@
 {
   "framework": "nextjs",
   "crons": [
-    { "path": "/api/cron/not-arrived", "schedule": "0 22 * * *" },
-    { "path": "/api/cron/resolve", "schedule": "0 2 * * *" }
+    {
+      "path": "/api/cron/not-arrived",
+      "schedule": "0 22 * * *"
+    },
+    {
+      "path": "/api/cron/resolve",
+      "schedule": "0 2 * * *"
+    },
+    {
+      "path": "/api/cron/roster-sync",
+      "schedule": "0 21 * * *"
+    }
   ]
 }

@@ -92,6 +92,13 @@
       "when": 1797187111878,
       "tag": "0012_cute_goblin_queen",
       "breakpoints": true
+    },
+    {
+      "idx": 13,
+      "version": "7",
+      "when": 1797188158872,
+      "tag": "0013_swift_jubilee",
+      "breakpoints": true
     }
   ]
 }
