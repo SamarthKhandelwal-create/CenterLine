@@ -166,10 +166,10 @@ async function issueResetFor(
   );
 
   if (result.status === 'failed') {
-    // The token stays live. A provider outage should not also cost the person their
-    // reset — an instructor can read the link out of the server log, and a retry in
-    // two minutes issues a fresh one.
-    console.error(`[password-reset] send failed for ${found.email}: ${result.error}`);
+    // The token stays live, and the link itself goes to the log: a provider outage must
+    // not be the end of the road, and reading it out of the log is the documented way
+    // back in when email is broken or was never set up. A retry issues a fresh one.
+    console.error(`[password-reset] send failed for ${found.email}: ${result.error}\n[password-reset] link for ${found.email}: ${resetUrl}`);
     return { status: 'send_failed', error: result.error };
   }
 
