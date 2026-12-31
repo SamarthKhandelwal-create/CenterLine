@@ -13,11 +13,15 @@ let cleanup: () => Promise<void>;
 let liberty: { id: string; name: string };
 let mason: { id: string; name: string };
 let anderson: { id: string; name: string };
+let runnerWas: string | undefined;
 
 beforeAll(async () => {
   ({ db, cleanup } = await createTestDb());
   (globalThis as { __centerlineDb?: unknown }).__centerlineDb = db;
   process.env.KSIS_BOT_SECRET ||= 'test-secret-for-ksis-session-flow';
+  // Take the helper path: without this startSession spawns a real KSIS bot process.
+  runnerWas = process.env.KSIS_RUNNER;
+  process.env.KSIS_RUNNER = 'helper';
   liberty = await makeCentre(db, { name: 'Kumon of Liberty Township - North' });
   mason = await makeCentre(db, { name: 'Kumon of Mason West' });
   anderson = await makeCentre(db, { name: 'Kumon of Anderson' });
@@ -25,6 +29,8 @@ beforeAll(async () => {
 
 afterAll(async () => {
   delete (globalThis as { __centerlineDb?: unknown }).__centerlineDb;
+  if (runnerWas === undefined) delete process.env.KSIS_RUNNER;
+  else process.env.KSIS_RUNNER = runnerWas;
   await cleanup();
 });
 
