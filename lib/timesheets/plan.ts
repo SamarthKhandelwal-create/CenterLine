@@ -111,6 +111,11 @@ export type EntryPlan =
       offCard?: boolean;
       /** The card covers the date and nothing on it is this packet. */
       noMatch?: boolean;
+      /**
+       * Set by the bot: the day KSIS planned the one packet holding this sheet, found but
+       * too far from the sheet's date to enter. Evidence for the page's real date.
+       */
+      seenOn?: string;
     };
 
 /** How far from the sheet's date a packet may be planned and still be the one meant. */

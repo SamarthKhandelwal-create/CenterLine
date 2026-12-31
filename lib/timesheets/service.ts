@@ -16,6 +16,7 @@ import type { TimesheetRow, TimesheetUpload } from '@/db/schema';
 import { alignReadings } from './align';
 import { centreUnsureNote, isCentreUnsureNote, placePage, type CentreOption } from './centre-name';
 import { classifyRow, flagDuplicates, type Aliases, type RowFields, type ShortlistEntry } from './classify';
+import { daysApart, guessFromComments, guessFromKsis } from './page-date';
 import { extractPage, splitPdf, timesheetCheckModel, timesheetModel, type ExtractedPage, type ExtractedRow } from './extract';
 import { nameSimilarity, normaliseName, type RosterStudent } from './match';
 import { parseLevelSheet, parseMarks, percentReadings, type Subject } from './notation';
@@ -528,6 +529,12 @@ export async function processUpload(uploadId: string, opts: { centres?: CentreOp
     return daysBefore >= -1 && daysBefore <= 45 ? d : null;
   };
   const ownDates = results.map((res) => (res.ok ? (plausibleDate(res.page.dateWritten) ?? plausibleDate(res.second?.dateWritten)) : null));
+  // No believable Date box: dates written in the page's Comments column, when at least
+  // two rows agree, are the best guess (a page of older work often says "did 11/3").
+  const commentGuesses = results.map((res, i) => {
+    if (!res.ok || ownDates[i]) return null;
+    return guessFromComments(res.page.rows.map((r) => r.comment), uploadedOn);
+  });
   const nearestDate = (i: number): string | null => {
     for (let k = 1; k < ownDates.length; k++) {
       if (ownDates[i - k]) return ownDates[i - k]!;
@@ -546,7 +553,15 @@ export async function processUpload(uploadId: string, opts: { centres?: CentreOp
     outputTokens += res.usage.outputTokens;
     datesWritten.push(res.page.dateWritten);
     // A scan can hold several days; each page is entered against its own date.
-    const pageDate = ownDates[i] ?? nearestDate(i);
+    const guess = commentGuesses[i];
+    const pageDate = ownDates[i] ?? guess?.date ?? nearestDate(i);
+    const dateNote = ownDates[i]
+      ? null
+      : guess
+        ? `Page date estimated as ${guess.date} from the Comments column (${guess.agree} rows agree)${res.page.dateWritten ? `; the Date box said "${res.page.dateWritten}"` : ''}`
+        : pageDate
+          ? `Page date estimated as ${pageDate} from the next page${res.page.dateWritten ? `; the Date box said "${res.page.dateWritten}"` : ''}; KSIS will confirm it`
+          : null;
     const kept = res.page.rows.filter((raw) => raw.name.trim() || raw.levelSheet.trim() || raw.marks.trim());
     const partners = res.second ? alignReadings(kept, res.second.rows) : kept.map(() => null);
     const place = places[i]!;
@@ -563,6 +578,7 @@ export async function processUpload(uploadId: string, opts: { centres?: CentreOp
       }
       const placed = placedByStudents.get(i);
       if (placed) c.warnings = [placed, ...c.warnings];
+      if (dateNote) c.warnings = [dateNote, ...c.warnings];
       toInsert.push({
         // Replaced below for pages that belong to another centre.
         uploadId,
@@ -1054,6 +1070,12 @@ export type QueueItem = {
    * card on this day and add only those. No grades are touched.
    */
   extrasOnly?: { date: string };
+  /**
+   * The page this row is on. `dateUnsure`: its Date box was blank or not believable, so
+   * the date is a guess; the bot first estimates it from where KSIS planned the page's
+   * packets, then enters the page.
+   */
+  page?: { key: string; dateUnsure: boolean };
 };
 
 export type UndoItem = {
@@ -1084,11 +1106,17 @@ export function extrasOf(row: Pick<TimesheetRow, 'raw' | 'secondRead' | 'time'>)
  */
 export async function buildQueue(centreId: string, withExtras = true): Promise<{ items: QueueItem[]; undos: UndoItem[] }> {
   const rows = await db
-    .select({ row: timesheetRow, classDate: timesheetUpload.classDate })
+    .select({ row: timesheetRow, classDate: timesheetUpload.classDate, datesWritten: timesheetUpload.datesWritten, uploadedAt: timesheetUpload.createdAt })
     .from(timesheetRow)
     .innerJoin(timesheetUpload, eq(timesheetUpload.id, timesheetRow.uploadId))
     .where(and(eq(timesheetRow.centreId, centreId), eq(timesheetRow.status, 'ready')))
     .orderBy(asc(timesheetUpload.classDate), asc(timesheetRow.page), asc(timesheetRow.line));
+  // A page's date is sure only when its own Date box says the date the row carries.
+  const pageInfo = (r: (typeof rows)[number]) => {
+    const written = ((r.datesWritten as string[]) ?? [])[r.row.page - 1] ?? '';
+    const d = written ? parseWrittenDate(written, new Date(r.uploadedAt).getUTCFullYear()) : null;
+    return { key: `${r.row.uploadId}:${r.row.page}`, dateUnsure: !d || d !== r.row.classDate };
+  };
 
   // Packets per student, subject and day on each scan, to recognise a several-packet day.
   const uploadIds = [...new Set(rows.map((r) => r.row.uploadId))];
@@ -1116,7 +1144,8 @@ export async function buildQueue(centreId: string, withExtras = true): Promise<{
 
   const roster = new Map((await loadRoster(centreId)).map((s) => [s.studentGuid, s]));
   const items: QueueItem[] = [];
-  for (const { row, classDate } of rows) {
+  for (const r of rows) {
+    const { row, classDate } = r;
     if (!row.subject) continue;
     const subject = row.subject as Subject;
     const f = fieldsOf(row);
@@ -1133,6 +1162,7 @@ export async function buildQueue(centreId: string, withExtras = true): Promise<{
       subject,
       usedDates: usedFor(row.id),
       extras: extrasOf(row),
+      page: pageInfo(r),
     };
     const input: EntryInput = {
       classDate: row.classDate ?? classDate,
@@ -1307,6 +1337,8 @@ export async function recordBotResult(centreId: string, r: BotResult): Promise<{
   } else if (r.plan.kind === 'review') {
     const [u] = await set({ status: 'needs_review', issues: [r.plan.reason], suggestedDate: r.plan.suggestedDate ?? null, ksisPlan: r.plan });
     if (u) await addVersion(db, u, 'ksis_held', `Held by the KSIS check: ${r.plan.reason}`, 'KSIS bot');
+    // Where KSIS planned this sheet is evidence for the page's real date.
+    if (u && r.plan.seenOn) await inferPageDates(centreId, u.uploadId, 'KSIS bot');
   } else if (r.mode === 'check') {
     // A preview is not a change to the row: leave updatedAt alone, or the bot (which
     // re-checks rows whose updatedAt moved) would check the same row forever.
@@ -1413,10 +1445,11 @@ async function dateUndatedPages(centreId: string) {
 }
 
 /**
- * A page's real date, learned from KSIS: when most of the rows already entered from one
- * page landed on the same day (at least three, and at least 60% of them), that day is
- * the page's date — an undated page, or a misread Date box. The page's held rows are
- * re-dated and queued again. Returns how many rows were queued.
+ * A page's date, estimated from KSIS: the days its rows went in, and the days KSIS planned
+ * the packets of rows it held. When at least three rows, and at least half, fall within a
+ * week of one day, that is the page's date — an undated page, a misread Date box, or a page
+ * of older work. Held rows dated more than a week away are re-dated and queued again.
+ * Returns how many rows were queued.
  */
 export async function inferPageDates(centreId: string, uploadId?: string, actor = 'CenterLine'): Promise<number> {
   const rows = await db
@@ -1427,17 +1460,23 @@ export async function inferPageDates(centreId: string, uploadId?: string, actor 
   for (const r of rows) pages.set(`${r.uploadId}:${r.page}`, [...(pages.get(`${r.uploadId}:${r.page}`) ?? []), r]);
   let queued = 0;
   for (const group of pages.values()) {
-    const entered = group.filter((r) => (r.status === 'entered' || r.status === 'already_entered') && (r.ksisPlan as { date?: string } | null)?.date);
-    if (entered.length < 3) continue;
-    const tally = new Map<string, number>();
-    for (const r of entered) {
-      const d = (r.ksisPlan as { date: string }).date;
-      tally.set(d, (tally.get(d) ?? 0) + 1);
-    }
-    const [top, n] = [...tally.entries()].sort((a, b) => b[1] - a[1])[0]!;
-    if (n < 3 || n < entered.length * 0.6) continue;
+    // Evidence: the day each entered row went in, and for a held row of a student we are
+    // sure of, the day KSIS planned the packet holding its sheet (the bot's `seenOn`).
+    const evidence = group
+      .map((r) => {
+        const plan = r.ksisPlan as { kind?: string; date?: string; seenOn?: string } | null;
+        if ((r.status === 'entered' || r.status === 'already_entered') && plan?.date) return plan.date;
+        if (r.status === 'needs_review' && plan?.kind === 'review' && plan.seenOn) return plan.seenOn;
+        return null;
+      })
+      .filter((d): d is string => !!d);
+    const guess = guessFromKsis(evidence);
+    if (!guess) continue;
+    const top = guess.date;
     for (const r of group) {
-      if (r.classDate === top || r.targetDate) continue;
+      // Within a week already: the usual KSIS check covers that, and re-dating would only
+      // chase the estimate around.
+      if (!r.classDate || r.targetDate || daysApart(r.classDate, top) <= 7) continue;
       const plan = r.ksisPlan as { kind?: string } | null;
       const retry = r.status === 'needs_review' && plan?.kind === 'review' && (r.studentGuid || r.confirm === 'plan');
       if (!retry && r.status !== 'ready') continue;
@@ -1447,7 +1486,7 @@ export async function inferPageDates(centreId: string, uploadId?: string, actor 
         .where(eq(timesheetRow.id, r.id))
         .returning();
       if (u) {
-        await addVersion(db, u, 'redated', `Page date taken from KSIS: ${n} of ${entered.length} rows on this page went in on ${top}`, actor);
+        await addVersion(db, u, 'redated', `Page date estimated as ${top} from KSIS: ${guess.agree} of ${guess.of} rows on this page have their packet planned within a week of it`, actor);
         queued++;
       }
     }

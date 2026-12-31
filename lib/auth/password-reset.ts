@@ -4,6 +4,7 @@ import { and, eq, isNull, sql } from 'drizzle-orm';
 import { db as defaultDb, type Db } from '@/db';
 import { centre as centreT, passwordResetToken, user as userT } from '@/db/schema';
 import { env } from '@/lib/env';
+import { canUseCentre } from '@/lib/auth/centre-access';
 import { getEmailProvider } from '@/lib/email/provider';
 import { RESET_EXPIRY_MINUTES, passwordResetEmail } from '@/lib/email/templates';
 import { canSignIn, hashPassword } from './password';
@@ -86,6 +87,65 @@ export async function requestPasswordReset(
   return lastFailure ? { status: 'send_failed', error: lastFailure } : { status: 'sent' };
 }
 
+/**
+ * A fresh single-use token for one account, with any outstanding one retired. Shared by
+ * the emailed reset and the link an instructor hands over in person.
+ */
+async function issueResetToken(userId: string, at: Date, db: Db): Promise<string> {
+  const token = generateResetToken();
+  await db.transaction(async (tx) => {
+    await tx
+      .update(passwordResetToken)
+      .set({ usedAt: at })
+      .where(and(eq(passwordResetToken.userId, userId), isNull(passwordResetToken.usedAt)));
+
+    await tx.insert(passwordResetToken).values({
+      userId,
+      tokenHash: hashResetToken(token),
+      expiresAt: new Date(at.getTime() + TOKEN_TTL_MS),
+      createdAt: at,
+    });
+  });
+  return token;
+}
+
+function resetUrlFor(token: string, origin: string): string {
+  const base = (env.APP_URL || origin).replace(/\/$/, '');
+  return `${base}/reset-password?token=${encodeURIComponent(token)}`;
+}
+
+/**
+ * A reset link for one account at the instructor's own centre, to read out or hand over
+ * — no email anywhere. This is the path that works when no email provider is set up,
+ * which is the default, and the only one that works for an address the centre's provider
+ * cannot deliver to.
+ *
+ * The caller must already have checked that the person asking is this centre's
+ * instructor; the centre is re-checked here so a stale id cannot reach another centre.
+ */
+export async function createResetLink(
+  args: { centreId: string; userId: string; origin: string; at?: Date },
+  db: Db = defaultDb,
+): Promise<{ url: string; name: string; email: string; expiresInMinutes: number }> {
+  const at = args.at ?? new Date();
+  const [person] = await db
+    .select({ id: userT.id, name: userT.name, email: userT.email, centreId: userT.centreId })
+    .from(userT)
+    .where(eq(userT.id, args.userId));
+  // Their own centre, or one they have been given — the same check every other page makes.
+  if (!person || !(await canUseCentre(person, args.centreId, db))) {
+    throw new Error('That person is not on this centre’s staff.');
+  }
+
+  const token = await issueResetToken(person.id, at, db);
+  return {
+    url: resetUrlFor(token, args.origin),
+    name: person.name,
+    email: person.email,
+    expiresInMinutes: RESET_EXPIRY_MINUTES,
+  };
+}
+
 /** Issues and emails one link, for one account. */
 async function issueResetFor(
   found: { id: string; email: string; name: string; centreName: string },
@@ -93,24 +153,8 @@ async function issueResetFor(
   db: Db,
 ): Promise<ResetRequestOutcome> {
   const at = args.at;
-  const token = generateResetToken();
-
-  await db.transaction(async (tx) => {
-    await tx
-      .update(passwordResetToken)
-      .set({ usedAt: at })
-      .where(and(eq(passwordResetToken.userId, found.id), isNull(passwordResetToken.usedAt)));
-
-    await tx.insert(passwordResetToken).values({
-      userId: found.id,
-      tokenHash: hashResetToken(token),
-      expiresAt: new Date(at.getTime() + TOKEN_TTL_MS),
-      createdAt: at,
-    });
-  });
-
-  const base = (env.APP_URL || args.origin).replace(/\/$/, '');
-  const resetUrl = `${base}/reset-password?token=${encodeURIComponent(token)}`;
+  const token = await issueResetToken(found.id, at, db);
+  const resetUrl = resetUrlFor(token, args.origin);
 
   const result = await getEmailProvider().send(
     passwordResetEmail({

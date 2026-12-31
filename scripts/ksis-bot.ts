@@ -692,9 +692,12 @@ const SEARCH_BACK_DAYS = 60;
  * packet holding the written sheet turns up, and plan against that day — only when exactly
  * one packet holds it. Changes only what the card shows, never data.
  */
-async function searchBack(page: Page, item: QueueItem): Promise<{ raw: RawCard; plan: EntryPlan } | null> {
+async function searchBack(page: Page, item: QueueItem): Promise<{ raw: RawCard; plan: EntryPlan } | { seenOn: string } | null> {
   const start = new Date(`${item.input.classDate}T12:00:00Z`).getTime();
-  for (let w = 1; w <= SEARCH_BACK_WINDOWS; w++) {
+  // A page whose Date box could not be believed is looked for further back: nothing is
+  // entered out there, but finding the packet tells CenterLine the page's real date.
+  const windows = item.page?.dateUnsure ? SEARCH_BACK_WINDOWS + 2 : SEARCH_BACK_WINDOWS;
+  for (let w = 1; w <= windows; w++) {
     const centre = new Date(start - w * 50 * 86_400_000).toISOString().slice(0, 10);
     const raw = await showDate(page, centre);
     if (!raw) return null;
@@ -702,9 +705,11 @@ async function searchBack(page: Page, item: QueueItem): Promise<{ raw: RawCard; 
     const found = packetHolding(card, item.input.levelSheets);
     if (found === 'passed' || found === 'ambiguous') return null;
     if (found === 'none') continue;
-    if (start - new Date(`${found.date}T12:00:00Z`).getTime() > SEARCH_BACK_DAYS * 86_400_000) return null;
+    // Too far back to enter on, but still the day KSIS planned this sheet: reported as
+    // evidence for the page's date, and entered on a later pass once the page is re-dated.
+    if (start - new Date(`${found.date}T12:00:00Z`).getTime() > SEARCH_BACK_DAYS * 86_400_000) return { seenOn: found.date };
     const plan = planEntry(card, { ...item.input, foundDate: found.date });
-    return plan.kind === 'review' ? null : { raw, plan };
+    return plan.kind === 'review' ? { seenOn: found.date } : { raw, plan };
   }
   return null;
 }
@@ -1154,18 +1159,22 @@ async function handleRow(page: Page, original: QueueItem, skipExtras?: string): 
     }
   }
   // A sure student whose sheet is not anywhere near the sheet's date: older work.
+  let seenOn: string | undefined;
   if (plan.kind === 'review' && plan.noMatch && !item.input.strict && !item.input.targetDate) {
     const older = await searchBack(page, item);
-    if (older) {
+    if (older && 'plan' in older) {
       before = older.raw;
       plan = older.plan;
       widened = true;
+    } else if (older) {
+      seenOn = older.seenOn;
     }
   }
 
   if (plan.kind === 'review') {
-    await api('/api/ksis/result', { centreId: CENTRE, rowId: item.rowId, mode, plan, confirmed });
-    await report({ log: `${who}: sent to you — ${plan.reason}` });
+    const held = seenOn ? { ...plan, seenOn, reason: `${plan.reason}. KSIS has it planned for ${seenOn}` } : plan;
+    await api('/api/ksis/result', { centreId: CENTRE, rowId: item.rowId, mode, plan: held, confirmed });
+    await report({ log: `${who}: sent to you — ${held.reason}` });
     return 'held';
   }
   const target = toCard(before).find((r) => r.row === plan.row);

@@ -1,5 +1,9 @@
 import Link from 'next/link';
+import { eq } from 'drizzle-orm';
+import { db } from '@/db';
+import { user as userT, userCentreAccess } from '@/db/schema';
 import { requireInstructor } from '@/lib/auth/current-user';
+import { env } from '@/lib/env';
 import { shiftsInRange } from '@/lib/staff/shifts';
 import {
   formatDuration,
@@ -16,6 +20,7 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table';
+import { ResetLinks } from './reset-links';
 
 export const dynamic = 'force-dynamic';
 
@@ -38,6 +43,20 @@ const SHIFT_EXPORT_DAYS = 90;
  */
 export default async function StaffPage() {
   const { centre } = await requireInstructor();
+
+  // Everyone who works here: based at this centre, or given it.
+  const based = await db
+    .select({ id: userT.id, name: userT.name, email: userT.email })
+    .from(userT)
+    .where(eq(userT.centreId, centre.id));
+  const granted = await db
+    .select({ id: userT.id, name: userT.name, email: userT.email })
+    .from(userCentreAccess)
+    .innerJoin(userT, eq(userT.id, userCentreAccess.userId))
+    .where(eq(userCentreAccess.centreId, centre.id));
+  const people = [...based, ...granted]
+    .filter((p, i, all) => all.findIndex((x) => x.id === p.id) === i)
+    .sort((a, b) => a.name.localeCompare(b.name));
 
   const to = new Date();
   const from = new Date(to.getTime() - DAYS * 24 * 60 * 60_000);
@@ -86,6 +105,8 @@ export default async function StaffPage() {
           </p>
         </section>
       ) : null}
+
+      <ResetLinks people={people} emailWorks={env.EMAIL_PROVIDER !== 'console'} />
 
       {shifts.length === 0 ? (
         <p className="py-16 text-center text-muted-foreground">
