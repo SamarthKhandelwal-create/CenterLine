@@ -1500,6 +1500,11 @@ export async function inferPageDates(centreId: string, uploadId?: string, actor 
  * since keep their state. Returns how many were queued.
  */
 export async function retryKsisHeld(centreId: string, actor: string): Promise<number> {
+  return (await retryKsisHeldRows(centreId, actor)).length;
+}
+
+/** As above, but says which rows became enterable — the bot needs to know if they repeat. */
+export async function retryKsisHeldRows(centreId: string, actor: string): Promise<string[]> {
   await dateUndatedPages(centreId);
   await inferPageDates(centreId, undefined, actor);
   // Held for review, moved to Not in KSIS, or set aside as a practice packet — each by
@@ -1508,7 +1513,7 @@ export async function retryKsisHeld(centreId: string, actor: string): Promise<nu
     .select()
     .from(timesheetRow)
     .where(and(eq(timesheetRow.centreId, centreId), inArray(timesheetRow.status, ['needs_review', 'unmatched', 'ignored'])));
-  let n = 0;
+  const freed: string[] = [];
   for (const row of held) {
     const issues = row.issues as string[];
     // Discontinued students stay where they are; a card held as locked before that rule
@@ -1540,16 +1545,16 @@ export async function retryKsisHeld(centreId: string, actor: string): Promise<nu
         .limit(1);
       if (touched.length) continue;
       const u = await reclassify(row, {}, 'retry', 'Checked again under the current rules', actor);
-      if (u.status === 'ready') n++;
+      if (u.status === 'ready') freed.push(row.id);
       continue;
     }
     if (!row.studentGuid && row.confirm !== 'plan') continue;
     if (row.status === 'ignored' && !(row.warnings as string[]).some((w) => w.startsWith('Practice packet'))) continue;
     // Judged again from scratch, so a rule change (a wider KSIS check) applies to it too.
     const u = await reclassify(row, {}, 'retry', 'Sent to KSIS again under the current rules', actor);
-    if (u.status === 'ready') n++;
+    if (u.status === 'ready') freed.push(row.id);
   }
-  return n;
+  return freed;
 }
 
 /**

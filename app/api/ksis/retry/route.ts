@@ -4,7 +4,7 @@ import { count, eq } from 'drizzle-orm';
 import { db } from '@/db';
 import { ksisStudent } from '@/db/schema';
 import { isAuthorizedBot } from '@/lib/ksis/bot-auth';
-import { retryKsisHeld } from '@/lib/timesheets/service';
+import { retryKsisHeldRows } from '@/lib/timesheets/service';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -21,9 +21,9 @@ export async function POST(request: Request) {
   if (!isAuthorizedBot(request)) return NextResponse.json({ error: 'unauthorized' }, { status: 401 });
   const parsed = Body.safeParse(await request.json().catch(() => null));
   if (!parsed.success) return NextResponse.json({ error: parsed.error.message }, { status: 400 });
-  const queued = await retryKsisHeld(parsed.data.centreId, 'KSIS bot');
+  const rowIds = await retryKsisHeldRows(parsed.data.centreId, 'KSIS bot');
   // A centre whose KSIS student list has never been read still needs a window: reading
   // that list is what makes its rows ready in the first place.
   const [known] = await db.select({ n: count() }).from(ksisStudent).where(eq(ksisStudent.centreId, parsed.data.centreId));
-  return NextResponse.json({ queued, rosterKnown: !!known?.n });
+  return NextResponse.json({ queued: rowIds.length, rowIds, rosterKnown: !!known?.n });
 }

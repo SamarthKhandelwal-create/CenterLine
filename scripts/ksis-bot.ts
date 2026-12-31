@@ -1388,8 +1388,8 @@ async function handleUndo(page: Page, u: UndoItem, gradesOnly = false) {
 // ─── Session ─────────────────────────────────────────────────────────────────────
 
 /** Ask CenterLine to judge the held rows again. Returns how many became enterable. */
-async function retryHeld(): Promise<{ queued: number; rosterKnown: boolean }> {
-  return api<{ queued: number; rosterKnown: boolean }>('/api/ksis/retry', { centreId: CENTRE });
+async function retryHeld(): Promise<{ queued: number; rowIds?: string[]; rosterKnown: boolean }> {
+  return api<{ queued: number; rowIds?: string[]; rosterKnown: boolean }>('/api/ksis/retry', { centreId: CENTRE });
 }
 
 async function session() {
@@ -1441,6 +1441,8 @@ async function session() {
     let lastWork = Date.now();
     let retries = 0;
     let retriesTotal = 0;
+    /** Rows this session has already put to KSIS and had sent back. */
+    const heldHere = new Set<string>();
     for (;;) {
       if (windowClosed) throw new Stopped('The KSIS window was closed.');
       if (await report({})) throw new Stopped('Stopped from CenterLine.');
@@ -1467,7 +1469,9 @@ async function session() {
         }
         for (const item of todo) {
           if (windowClosed || (await report({}))) throw new Stopped('Stopped.');
-          tally[await handleRow(page, item)]++;
+          const outcome = await handleRow(page, item);
+          tally[outcome]++;
+          if (outcome === 'held') heldHere.add(item.rowId);
           seen.set(item.rowId, item.updatedAt);
         }
       } else if (mode === 'enter' && retries < RETRY_PASSES && retriesTotal < RETRY_PASSES_TOTAL) {
@@ -1477,10 +1481,20 @@ async function session() {
         retries++;
         retriesTotal++;
         await report({ status: 'working', message: 'Looking at the held rows again…' });
-        const { queued } = await retryHeld();
-        await report({ log: queued ? `Second look ${retries}: ${queued} more row(s) can go in.` : `Second look ${retries}: nothing more can go in automatically.` });
-        if (queued) lastWork = Date.now();
-        else retries = RETRY_PASSES;
+        const { queued, rowIds } = await retryHeld();
+        // The same rows coming back is not progress: this session has already put each
+        // of them to KSIS and been told no. Freeing them again would only walk the same
+        // cards until the budget ran out, so the run finishes here instead.
+        const fresh = rowIds ? rowIds.filter((id) => !heldHere.has(id)) : [];
+        const again = queued - fresh.length;
+        if (!queued || (rowIds && !fresh.length)) {
+          await report({ log: `Second look ${retries}: nothing more can go in automatically${again ? ` (the same ${again} row(s) came back)` : ''}.` });
+          retries = RETRY_PASSES;
+          retriesTotal = RETRY_PASSES_TOTAL;
+        } else {
+          await report({ log: `Second look ${retries}: ${fresh.length || queued} more row(s) can go in.` });
+          lastWork = Date.now();
+        }
       } else {
         // Done. The window stays open for the person to close — it is their record of
         // the run, and anything they fix goes straight in. The other centre is not kept
