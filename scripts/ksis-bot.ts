@@ -707,6 +707,11 @@ const SEARCH_BACK_DAYS = 60;
  * packet holding the written sheet turns up, and plan against that day — only when exactly
  * one packet holds it. Changes only what the card shows, never data.
  */
+/** "a, b or c" — a list a person reads, not an array. */
+function orList(xs: string[]): string {
+  return xs.length < 2 ? (xs[0] ?? '') : `${xs.slice(0, -1).join(', ')} or ${xs[xs.length - 1]}`;
+}
+
 async function searchBack(page: Page, item: QueueItem): Promise<{ raw: RawCard; plan: EntryPlan } | { seenOn: string } | { ambiguous: string[] } | null> {
   const start = new Date(`${item.input.classDate}T12:00:00Z`).getTime();
   // A page whose Date box could not be believed is looked for further back: nothing is
@@ -1196,7 +1201,11 @@ async function handleRow(page: Page, original: QueueItem, skipExtras?: string): 
 
   if (plan.kind === 'review') {
     const held = choices
-      ? { ...plan, reason: `KSIS has this sheet on more than one day — ${choices.join(' and ')} — because the packet was done twice; say which one`, suggestedDate: choices[choices.length - 1] }
+      ? {
+          ...plan,
+          reason: `KSIS has this sheet on ${choices.length} days — ${orList(choices)} — because the packet was done again; say which one`,
+          suggestedDate: choices[choices.length - 1],
+        }
       : seenOn
         ? { ...plan, seenOn, reason: `${plan.reason}. KSIS has it planned for ${seenOn}` }
         : plan;
