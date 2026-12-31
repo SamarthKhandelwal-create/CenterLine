@@ -120,6 +120,12 @@ const LOGIN_TIMEOUT_MS = 15 * 60_000;
  */
 const RETRY_PASSES = 4;
 /**
+ * A whole session's budget. The count above starts again whenever real work happens, so
+ * that a row you fix by hand gets the held rows looked at afresh; this one never does,
+ * which is what guarantees a session ends rather than circling between the two.
+ */
+const RETRY_PASSES_TOTAL = 12;
+/**
  * How long a finished window waits for the person to close it, if they never do. The
  * other centre does not wait on it: asking for its session stops a watching one.
  */
@@ -1434,6 +1440,7 @@ async function session() {
 
     let lastWork = Date.now();
     let retries = 0;
+    let retriesTotal = 0;
     for (;;) {
       if (windowClosed) throw new Stopped('The KSIS window was closed.');
       if (await report({})) throw new Stopped('Stopped from CenterLine.');
@@ -1463,11 +1470,12 @@ async function session() {
           tally[await handleRow(page, item)]++;
           seen.set(item.rowId, item.updatedAt);
         }
-      } else if (mode === 'enter' && retries < RETRY_PASSES) {
+      } else if (mode === 'enter' && retries < RETRY_PASSES && retriesTotal < RETRY_PASSES_TOTAL) {
         // The queue is empty, but entering those rows taught CenterLine the real dates of
         // the pages they came from — which is what most held rows were waiting on. Judge
         // them again and carry on in this same window, so the run finishes by itself.
         retries++;
+        retriesTotal++;
         await report({ status: 'working', message: 'Looking at the held rows again…' });
         const { queued } = await retryHeld();
         await report({ log: queued ? `Second look ${retries}: ${queued} more row(s) can go in.` : `Second look ${retries}: nothing more can go in automatically.` });
