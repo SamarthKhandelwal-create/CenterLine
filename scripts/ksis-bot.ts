@@ -1488,11 +1488,11 @@ async function session() {
         const fresh = rowIds ? rowIds.filter((id) => !heldHere.has(id)) : [];
         const again = queued - fresh.length;
         if (!queued || (rowIds && !fresh.length)) {
-          await report({ log: `Second look ${retries}: nothing more can go in automatically${again ? ` (the same ${again} row(s) came back)` : ''}.` });
+          await report({ log: `Second look ${retriesTotal}: nothing more can go in automatically${again ? ` (the same ${again} row(s) came back)` : ''}.` });
           retries = RETRY_PASSES;
           retriesTotal = RETRY_PASSES_TOTAL;
         } else {
-          await report({ log: `Second look ${retries}: ${fresh.length || queued} more row(s) can go in.` });
+          await report({ log: `Second look ${retriesTotal}: ${fresh.length || queued} more row(s) can go in.` });
           lastWork = Date.now();
         }
       } else {
