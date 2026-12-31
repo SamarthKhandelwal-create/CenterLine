@@ -265,10 +265,11 @@ export function planEntry(card: CardRow[], input: EntryInput): EntryPlan {
 /**
  * Looking back through older parts of a score card for work the usual window does not
  * show: the date of the one packet that holds the written sheet, `none` if this part of
- * the card has none, `ambiguous` if more than one, and `passed` once the card is already
+ * the card has none, the days themselves if more than one packet holds it (the student
+ * redid it, so only a person can say which), and `passed` once the card is already
  * before the sheet (every packet at that level ends below it), so there is no point going further.
  */
-export function packetHolding(card: CardRow[], levelSheets: LevelSheet[]): { date: string } | 'none' | 'ambiguous' | 'passed' {
+export function packetHolding(card: CardRow[], levelSheets: LevelSheet[]): { date: string } | { ambiguous: string[] } | 'none' | 'passed' {
   const hits = new Set<string>();
   let sameLevel = 0;
   let below = 0;
@@ -282,7 +283,7 @@ export function packetHolding(card: CardRow[], levelSheets: LevelSheet[]): { dat
     }
   }
   if (hits.size === 1) return { date: [...hits][0]! };
-  if (hits.size > 1) return 'ambiguous';
+  if (hits.size > 1) return { ambiguous: [...hits].sort() };
   return sameLevel > 0 && below === sameLevel ? 'passed' : 'none';
 }
 

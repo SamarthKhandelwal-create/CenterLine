@@ -203,7 +203,7 @@ describe('older work found further back on the card', () => {
     expect(packetHolding(sampleCard(), [{ level: 'C', sheet: 170 }])).toBe('passed');
     expect(packetHolding(sampleCard(), [{ level: 'D', sheet: 1 }])).toBe('none');
     const twice = [...sampleCard(), { row: 4, date: '2026-11-21', ch: 'H', level: 'C', from: 151, to: 155, scores: Array<string | null>(10).fill(null) }];
-    expect(packetHolding(twice, [{ level: 'C', sheet: 152 }])).toBe('ambiguous');
+    expect(packetHolding(twice, [{ level: 'C', sheet: 152 }])).toEqual({ ambiguous: ['2026-11-18', '2026-11-21'] });
   });
 
   it('never uses a found day for a student who is not certain', () => {

@@ -707,7 +707,7 @@ const SEARCH_BACK_DAYS = 60;
  * packet holding the written sheet turns up, and plan against that day — only when exactly
  * one packet holds it. Changes only what the card shows, never data.
  */
-async function searchBack(page: Page, item: QueueItem): Promise<{ raw: RawCard; plan: EntryPlan } | { seenOn: string } | null> {
+async function searchBack(page: Page, item: QueueItem): Promise<{ raw: RawCard; plan: EntryPlan } | { seenOn: string } | { ambiguous: string[] } | null> {
   const start = new Date(`${item.input.classDate}T12:00:00Z`).getTime();
   // A page whose Date box could not be believed is looked for further back: nothing is
   // entered out there, but finding the packet tells CenterLine the page's real date.
@@ -718,7 +718,11 @@ async function searchBack(page: Page, item: QueueItem): Promise<{ raw: RawCard; 
     if (!raw) return null;
     const card = toCard(raw);
     const found = packetHolding(card, item.input.levelSheets);
-    if (found === 'passed' || found === 'ambiguous') return null;
+    if (found === 'passed') return null;
+    // The student redid this packet, so KSIS holds the sheet on more than one day and
+    // nothing on the paper says which. Naming the days turns it into a question a person
+    // can answer in one go, instead of "no nearby day has it" sending them into KSIS.
+    if (typeof found === 'object' && 'ambiguous' in found) return found;
     if (found === 'none') continue;
     // Too far back to enter on, but still the day KSIS planned this sheet: reported as
     // evidence for the page's date, and entered on a later pass once the page is re-dated.
@@ -1167,27 +1171,35 @@ async function handleRow(page: Page, original: QueueItem, skipExtras?: string): 
   // only packet holding that sheet is the one meant.
   if (plan.kind === 'review' && plan.suggestedDate && !item.input.strict && !item.input.targetDate) {
     const found = packetHolding(toCard(before), item.input.levelSheets);
-    const backDays = typeof found === 'object' ? (Date.parse(item.input.classDate) - Date.parse(found.date)) / 86_400_000 : Infinity;
-    if (typeof found === 'object' && backDays <= SEARCH_BACK_DAYS && backDays >= -14) {
-      const again = planEntry(toCard(before), { ...item.input, foundDate: found.date });
+    const one = typeof found === 'object' && 'date' in found ? found : null;
+    const backDays = one ? (Date.parse(item.input.classDate) - Date.parse(one.date)) / 86_400_000 : Infinity;
+    if (one && backDays <= SEARCH_BACK_DAYS && backDays >= -14) {
+      const again = planEntry(toCard(before), { ...item.input, foundDate: one.date });
       if (again.kind !== 'review') plan = again;
     }
   }
   // A sure student whose sheet is not anywhere near the sheet's date: older work.
   let seenOn: string | undefined;
+  let choices: string[] | undefined;
   if (plan.kind === 'review' && plan.noMatch && !item.input.strict && !item.input.targetDate) {
     const older = await searchBack(page, item);
     if (older && 'plan' in older) {
       before = older.raw;
       plan = older.plan;
       widened = true;
+    } else if (older && 'ambiguous' in older) {
+      choices = older.ambiguous;
     } else if (older) {
       seenOn = older.seenOn;
     }
   }
 
   if (plan.kind === 'review') {
-    const held = seenOn ? { ...plan, seenOn, reason: `${plan.reason}. KSIS has it planned for ${seenOn}` } : plan;
+    const held = choices
+      ? { ...plan, reason: `KSIS has this sheet on more than one day — ${choices.join(' and ')} — because the packet was done twice; say which one`, suggestedDate: choices[choices.length - 1] }
+      : seenOn
+        ? { ...plan, seenOn, reason: `${plan.reason}. KSIS has it planned for ${seenOn}` }
+        : plan;
     await api('/api/ksis/result', { centreId: CENTRE, rowId: item.rowId, mode, plan: held, confirmed });
     await report({ log: `${who}: sent to you — ${held.reason}` });
     return 'held';
@@ -1661,6 +1673,55 @@ async function probe(name: string, subject: 'M' | 'R', date: string) {
 }
 
 /**
+ * Read-only dev tool: every packet KSIS has planned for one student, stepping the card's
+ * date range back a window at a time. This is what the bot's own search for older work
+ * sees, printed — so a row held with "no nearby day has X" can be checked against the
+ * card instead of guessed at. Changes nothing; the firewall blocks any save.
+ *   node node_modules/tsx/dist/cli.mjs scripts/ksis-bot.ts card "<KSIS name>" <M|R> <YYYY-MM-DD> [windows]
+ */
+async function cardHistory(name: string, subject: 'M' | 'R', date: string, windows: number) {
+  const { browser, page } = await openKsis();
+  try {
+    for (let i = 0; i < 20 && !(await page.getByText('Enter ReportB', { exact: true }).isVisible().catch(() => false)); i++) await page.waitForTimeout(1000);
+    firewall.armed = true;
+    await page.goto(`${KSIS}/#!/reportbeditgrid`);
+    const cd = subject === 'M' ? '010' : '022';
+    let who: { studentGuid: string; classId: string } | null = null;
+    for (let i = 0; i < 40 && !who; i++) {
+      await page.waitForTimeout(500);
+      who = await page.evaluate(
+        ({ name, cd }) => {
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          const s = [...document.querySelectorAll('.ng-scope')].map((e) => (window as any).angular.element(e).scope()).find((x: any) => x?.vm?.rbeData?.data);
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          const r = s?.vm.rbeData.data.find((x: any) => x.studentName === name && x.subject?.subjectCd === cd);
+          return r ? { studentGuid: r.studentGuid, classId: String(r.classId) } : null;
+        },
+        { name, cd },
+      );
+      if (!who && i % 8 === 7) await page.locator('.pagination li a', { hasText: '›' }).first().click().catch(() => {});
+    }
+    if (!who) throw new Error(`${name} not found in Report B`);
+    const item = { ...who, studentName: name, subject };
+    const show = (raw: RawCard, label: string) => {
+      const rows = toCard(raw).filter((r) => r.from != null || r.level);
+      console.log(`\n--- ${label}: ${rows.length} row(s) ---`);
+      for (const r of rows) console.log(`  ${r.date}  ${r.level || '—'} ${r.from ?? ''}${r.to != null ? `–${r.to}` : ''}`);
+    };
+    show(await openCard(page, item), 'as the card opens');
+    const start = Date.parse(`${date}T12:00:00Z`);
+    for (let w = 0; w <= windows; w++) {
+      const centre = new Date(start - w * 50 * 86_400_000).toISOString().slice(0, 10);
+      const raw = await showDate(page, centre);
+      if (!raw) { console.log(`\n--- centred on ${centre}: the card would not show it ---`); continue; }
+      show(raw, `centred on ${centre} (${w * 50} days back)`);
+    }
+  } finally {
+    await browser.close().catch(() => {});
+  }
+}
+
+/**
  * Read-only dev tool: what the score card looks like to the bot. Prints the column
  * headers (with which are locked), the score and time pads, then on one empty day row
  * types a time on the time pad and a comment, shows exactly which cells changed, tries
@@ -1741,7 +1802,11 @@ async function layout(name: string, subject: 'M' | 'R') {
   }
 }
 
-if (process.argv[2] === 'layout') {
+if (process.argv[2] === 'card') {
+  cardHistory(process.argv[3] ?? '', (process.argv[4] as 'M' | 'R') ?? 'M', process.argv[5] ?? '', Number(process.argv[6] ?? 2))
+    .then(() => process.exit(0))
+    .catch((e) => { console.error(e); process.exit(1); });
+} else if (process.argv[2] === 'layout') {
   layout(process.argv[3] ?? '-', (process.argv[4] as 'M' | 'R') ?? 'M')
     .catch((e) => console.error('LAYOUT failed:', e))
     .finally(() => process.exit(0));
