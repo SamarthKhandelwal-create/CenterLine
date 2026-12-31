@@ -114,7 +114,16 @@ async function rememberSignIn(ctx: BrowserContext, page?: Page) {
 }
 const LOGIN_TIMEOUT_MS = 15 * 60_000;
 /** Sessions start by themselves when there is work, so an idle one need not wait long. */
-const IDLE_TIMEOUT_MS = 5 * 60_000;
+/**
+ * How many times one session re-judges its held rows. Each entry teaches CenterLine a
+ * page's real date, so the pass after it frees more rows; it settles within a few.
+ */
+const RETRY_PASSES = 4;
+/**
+ * How long a finished window waits for the person to close it, if they never do. The
+ * other centre does not wait on it: asking for its session stops a watching one.
+ */
+const DONE_TIMEOUT_MS = 60 * 60_000;
 const POLL_MS = 10_000;
 
 /** Score card sheet columns, read from the live KSIS grid (SpreadJS). */
@@ -1372,8 +1381,30 @@ async function handleUndo(page: Page, u: UndoItem, gradesOnly = false) {
 
 // ─── Session ─────────────────────────────────────────────────────────────────────
 
+/** Ask CenterLine to judge the held rows again. Returns how many became enterable. */
+async function retryHeld(): Promise<{ queued: number; rosterKnown: boolean }> {
+  return api<{ queued: number; rosterKnown: boolean }>('/api/ksis/retry', { centreId: CENTRE });
+}
+
 async function session() {
   if (!SECRET || !CENTRE || !JOB) throw new Error('Missing KSIS_BOT_SECRET, KSIS_CENTRE_ID or job id');
+  // Learn whether this session enters or only checks before deciding anything.
+  await report({});
+
+  // Nothing to enter: finish here, without a window. A row being sent to you changes the
+  // scan, which asks for a session — and a window that opens, finds nothing and shuts
+  // again is only in the way. Held rows get their second look first, in case that frees
+  // some: if it does, the window opens with real work to do.
+  const first = await api<{ items: QueueItem[]; undos: UndoItem[] }>(`/api/ksis/queue?centreId=${CENTRE}&extras=1`);
+  if (!first.items.length && !first.undos.length) {
+    const { queued, rosterKnown } = mode === 'enter' ? await retryHeld() : { queued: 0, rosterKnown: true };
+    if (!queued && rosterKnown) {
+      await report({ status: 'stopped', message: 'Nothing to enter.', log: 'Nothing to enter — no KSIS window was opened.' });
+      return;
+    }
+    if (queued) await report({ log: `A second look at the held rows freed ${queued} — opening KSIS.` });
+  }
+
   await report({ log: 'Starting the KSIS window…' });
   const { browser, page } = await openKsis();
   const tally = { written: 0, already: 0, held: 0, checked: 0, undone: 0 };
@@ -1402,6 +1433,7 @@ async function session() {
     if (ONLY_STUDENT) await report({ log: `Only working on "${process.env.KSIS_ONLY_STUDENT}" this session (KSIS_ONLY_STUDENT).` });
 
     let lastWork = Date.now();
+    let retries = 0;
     for (;;) {
       if (windowClosed) throw new Stopped('The KSIS window was closed.');
       if (await report({})) throw new Stopped('Stopped from CenterLine.');
@@ -1428,13 +1460,27 @@ async function session() {
           tally[await handleRow(page, item)]++;
           seen.set(item.rowId, item.updatedAt);
         }
+      } else if (mode === 'enter' && retries < RETRY_PASSES) {
+        // The queue is empty, but entering those rows taught CenterLine the real dates of
+        // the pages they came from — which is what most held rows were waiting on. Judge
+        // them again and carry on in this same window, so the run finishes by itself.
+        retries++;
+        await report({ status: 'working', message: 'Looking at the held rows again…' });
+        const { queued } = await retryHeld();
+        await report({ log: queued ? `Second look ${retries}: ${queued} more row(s) can go in.` : `Second look ${retries}: nothing more can go in automatically.` });
+        if (queued) lastWork = Date.now();
+        else retries = RETRY_PASSES;
       } else {
-        if (Date.now() - lastWork > IDLE_TIMEOUT_MS) throw new Stopped('Nothing new for 5 minutes.');
+        // Done. The window stays open for the person to close — it is their record of
+        // the run, and anything they fix goes straight in. The other centre is not kept
+        // out: asking for its session stops a watching one (lib/ksis/jobs startSession),
+        // which the check at the top of this loop obeys.
+        if (Date.now() - lastWork > DONE_TIMEOUT_MS) throw new Stopped('Finished.');
         await report({
           status: 'watching',
           message:
             mode === 'enter'
-              ? `Watching for rows you finish reviewing — they are entered as soon as they are ready. ${tally.written} entered so far.`
+              ? `Finished: ${tally.written} entered, ${tally.held} need you. Anything you fix goes in straight away. Close this window when you are done with it.`
               : `Check finished: ${tally.checked} would be entered, ${tally.held} sent to you. Close the window or press Stop.`,
         });
         await page.waitForTimeout(POLL_MS).catch(() => {});
