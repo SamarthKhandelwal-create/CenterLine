@@ -1447,6 +1447,9 @@ async function session() {
 
       if (work > 0) {
         lastWork = Date.now();
+        // Real work means fresh evidence about the pages these rows came from, so the
+        // held rows deserve their passes again — including after you fix one by hand.
+        retries = 0;
         await report({ status: 'working', message: `Working through ${work} item(s).` });
         if (mode === 'enter') {
           for (const u of undos) {
