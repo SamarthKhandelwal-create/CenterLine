@@ -21,7 +21,8 @@ export async function POST(request: Request) {
   if (!isAuthorizedBot(request)) return NextResponse.json({ error: 'unauthorized' }, { status: 401 });
   const parsed = Body.safeParse(await request.json().catch(() => null));
   if (!parsed.success) return NextResponse.json({ error: parsed.error.message }, { status: 400 });
-  const rowIds = await retryKsisHeldRows(parsed.data.centreId, 'KSIS bot');
+  // Only rows whose page date has moved since KSIS refused them: see retryKsisHeldRows.
+  const rowIds = await retryKsisHeldRows(parsed.data.centreId, 'KSIS bot', { onlyIfDateChanged: true });
   // A centre whose KSIS student list has never been read still needs a window: reading
   // that list is what makes its rows ready in the first place.
   const [known] = await db.select({ n: count() }).from(ksisStudent).where(eq(ksisStudent.centreId, parsed.data.centreId));

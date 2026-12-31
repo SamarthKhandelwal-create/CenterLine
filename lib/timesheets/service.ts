@@ -1335,7 +1335,9 @@ export async function recordBotResult(centreId: string, r: BotResult): Promise<{
     const [u] = await set({ status: 'ignored', warnings: [...(row.warnings as string[]), `Practice packet: ${r.plan.reason}`], ksisPlan: r.plan });
     if (u) await addVersion(db, u, 'ignore', `Ignored automatically as a practice packet: ${r.plan.reason}`, 'KSIS bot');
   } else if (r.plan.kind === 'review') {
-    const [u] = await set({ status: 'needs_review', issues: [r.plan.reason], suggestedDate: r.plan.suggestedDate ?? null, ksisPlan: r.plan });
+    // The date it was judged against, kept with the plan: an automatic second look is
+    // only worth taking once that date has changed.
+    const [u] = await set({ status: 'needs_review', issues: [r.plan.reason], suggestedDate: r.plan.suggestedDate ?? null, ksisPlan: { ...r.plan, plannedFor: row.classDate ?? null } });
     if (u) await addVersion(db, u, 'ksis_held', `Held by the KSIS check: ${r.plan.reason}`, 'KSIS bot');
     // Where KSIS planned this sheet is evidence for the page's real date.
     if (u && r.plan.seenOn) await inferPageDates(centreId, u.uploadId, 'KSIS bot');
@@ -1503,8 +1505,17 @@ export async function retryKsisHeld(centreId: string, actor: string): Promise<nu
   return (await retryKsisHeldRows(centreId, actor)).length;
 }
 
-/** As above, but says which rows became enterable — the bot needs to know if they repeat. */
-export async function retryKsisHeldRows(centreId: string, actor: string): Promise<string[]> {
+/**
+ * As above, but says which rows became enterable — the bot needs to know if they repeat.
+ *
+ * `onlyIfDateChanged`: the bot's own second look, taken when its queue drains. KSIS has
+ * already refused these rows once this session; the one thing that can change the answer
+ * is the page's date, learned from what did go in. Without this it frees every held row
+ * again, walks the same cards, and is told the same no — 144 rows, nothing entered, on
+ * the run that showed this up. The button a person presses stays unconditional, because
+ * there the reason to look again is usually a rule that has changed.
+ */
+export async function retryKsisHeldRows(centreId: string, actor: string, opts: { onlyIfDateChanged?: boolean } = {}): Promise<string[]> {
   await dateUndatedPages(centreId);
   await inferPageDates(centreId, undefined, actor);
   // Held for review, moved to Not in KSIS, or set aside as a practice packet — each by
@@ -1550,6 +1561,9 @@ export async function retryKsisHeldRows(centreId: string, actor: string): Promis
     }
     if (!row.studentGuid && row.confirm !== 'plan') continue;
     if (row.status === 'ignored' && !(row.warnings as string[]).some((w) => w.startsWith('Practice packet'))) continue;
+    // Nothing has changed since KSIS refused this row: asking again gets the same answer.
+    const judged = (plan as { plannedFor?: string | null }).plannedFor;
+    if (opts.onlyIfDateChanged && judged !== undefined && judged === (row.classDate ?? null)) continue;
     // Judged again from scratch, so a rule change (a wider KSIS check) applies to it too.
     const u = await reclassify(row, {}, 'retry', 'Sent to KSIS again under the current rules', actor);
     if (u.status === 'ready') freed.push(row.id);
