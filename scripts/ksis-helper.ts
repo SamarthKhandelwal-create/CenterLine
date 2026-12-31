@@ -26,6 +26,15 @@ import { join } from 'node:path';
 const APP = (process.env.APP_URL || '').replace(/\/$/, '');
 const SECRET = process.env.KSIS_BOT_SECRET ?? '';
 const NAME = (process.env.KSIS_HELPER_NAME || hostname()).slice(0, 80);
+/**
+ * The centres this computer's KSIS sign-in can open, comma separated, as CenterLine
+ * names them. Other centres share the site, and their work cannot be done from here:
+ * without this the helper picks up a session it can only fail. Unset claims anything.
+ */
+const CENTRES = (process.env.KSIS_CENTRES || '')
+  .split(',')
+  .map((c) => c.trim())
+  .filter(Boolean);
 const POLL_MS = 5000;
 const root = process.cwd();
 const logDir = join(root, '.ksis-backups', 'logs');
@@ -63,7 +72,7 @@ async function claim(): Promise<{ id: string; centreId: string; centreName: stri
   const res = await fetch(`${APP}/api/ksis/claim`, {
     method: 'POST',
     headers: { 'content-type': 'application/json', authorization: `Bearer ${SECRET}` },
-    body: JSON.stringify({ helper: NAME }),
+    body: JSON.stringify({ helper: NAME, centres: CENTRES }),
     signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
   });
   if (res.status === 401) throw new Error('CenterLine refused the KSIS_BOT_SECRET in .env.local — it must match the one on the site.');

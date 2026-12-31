@@ -128,13 +128,26 @@ export async function requestStop(centreId: string): Promise<void> {
  * The helper asks for work: hands over the oldest requested session (any centre) and
  * marks it started, so a second helper cannot take it too. Its heartbeat counts from now.
  */
-export async function claimSession(helper: string): Promise<{ id: string; centreId: string; centreName: string; mode: string } | null> {
+export async function claimSession(
+  helper: string,
+  /**
+   * The centres this helper's KSIS sign-in can actually open. A centre computer shares
+   * the site with every other centre, and its KSIS account opens only its own: without
+   * this it picks up another centre's work, carries it to a sign-in that cannot open
+   * that centre, and the session fails on arrival. Empty or absent means no filter, so
+   * an older helper keeps working as before.
+   */
+  centres?: string[],
+): Promise<{ id: string; centreId: string; centreName: string; mode: string } | null> {
+  const allowed = (centres ?? []).map((c) => c.trim().toLowerCase()).filter(Boolean);
   const waiting = await db.select().from(ksisJob).where(eq(ksisJob.status, 'requested')).orderBy(ksisJob.createdAt);
+  const names = new Map((await db.select({ id: centre.id, name: centre.name }).from(centre)).map((c) => [c.id, c.name]));
   for (const job of waiting) {
     if (!isLive(job)) {
       await currentJob(job.centreId);
       continue;
     }
+    if (allowed.length && !allowed.includes((names.get(job.centreId) ?? '').toLowerCase())) continue;
     const [claimed] = await db
       .update(ksisJob)
       .set({ status: 'starting', message: `Opening KSIS on ${helper}…`, heartbeatAt: sql`now()`, log: [...(job.log as string[]), `Picked up by ${helper}`] })
