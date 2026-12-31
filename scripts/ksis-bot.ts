@@ -1207,7 +1207,11 @@ async function handleRow(page: Page, original: QueueItem, skipExtras?: string): 
           suggestedDate: choices[choices.length - 1],
         }
       : seenOn
-        ? { ...plan, seenOn, reason: `${plan.reason}. KSIS has it planned for ${seenOn}` }
+        ? // Too far back to enter on its own — an empty packet that old is more likely one
+          // the student skipped (two rows once went onto July and September packets and
+          // had to be undone). The day itself is still the answer, so it is offered as a
+          // button for the instructor to confirm rather than left for them to type.
+          { ...plan, seenOn, suggestedDate: seenOn, reason: `${plan.reason}. KSIS has it planned for ${seenOn}` }
         : plan;
     await api('/api/ksis/result', { centreId: CENTRE, rowId: item.rowId, mode, plan: held, confirmed });
     await report({ log: `${who}: sent to you — ${held.reason}` });
